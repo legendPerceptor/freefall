@@ -1,0 +1,358 @@
+import asyncio
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from freefall.commands import Command, LineParser, Rejected
+from freefall.config import Config
+from freefall.server.session import Session
+
+
+LINE = 'collect_list 1 2 100 80 {"count":20,"fields":["歌名","点赞量"]}\n'
+
+
+def test_window_command_is_opt_in_and_read_only():
+    assert not any(isinstance(c, Command) for c in LineParser().feed(LINE))
+    cmd, = LineParser(window_reads=True).feed(LINE)
+    assert cmd.verb == "inspect" and cmd.raw == "inspect 1 2 100 80"
+    assert cmd.args["collection"] == {"count": 20, "fields": ["歌名", "点赞量"]}
+    for bad in ("true", "0", "31", "null"):
+        assert isinstance(LineParser(window_reads=True).feed(LINE.replace("20", bad))[0], Rejected)
+
+
+async def session(**kwargs):
+    s = Session(Config(provider="fake", decider="fake"), ws=AsyncMock())
+    s.owner = True
+    await s.create(dict(modes=["drive"], mode="drive", drive_consent=True, **kwargs))
+    return s
+
+
+def table(key, seq):
+    return json.dumps(dict(type="ax.elements", data=dict(
+        table=f"t{seq}", window_cmd=key, frame_seq=seq, frame=[128, 96], elements=[]
+    )))
+
+
+def test_dynamic_requires_open_and_rejects_previous_app():
+    async def run():
+        s = await session(capabilities=["window.read.v1"])
+        assert s.brain().cfg.window_tools == "dynamic"
+        with pytest.raises(ValueError):
+            await s.receive(table("a", 1))
+        s.opening_window = "a"
+        await s.receive(table("a", 2))
+        s.opening_window = "b"
+        await s.receive(table("b", 3))
+        s.opening_window = None
+        with pytest.raises(ValueError):
+            await s.receive(table("a", 4))
+        assert s.elements.latest.table == "t3"
+        brain = s.brain()
+        cmd, = LineParser(window_reads=True).feed(LINE)
+        brain.remember_window_rows(cmd, [["歌名", "1万"], ["歌名", "1万"]])
+        assert len(brain.window_rows) == 1 and "1万" in brain.window_rows[0]
+        assert not s.brain().window_rows
+        t = s.tasks.add("test")
+        s.tasks.done(t.id)
+        s.asked.add(t.id)
+        await s.publish_tasks()
+        assert json.loads(s.ws.send.call_args.args[0])["data"]["outcome"] == "needs_input"
+
+    asyncio.run(run())
+
+
+def test_fixed_and_legacy_clients():
+    async def run():
+        fixed = await session(capabilities=["window.read.v1"], target_app="org.demo")
+        assert fixed.brain().cfg.window_tools == "fixed"
+        for caps in ([], ["live", "window.read.v1"]):
+            s = await session(capabilities=caps)
+            assert not s.window_tools
+            with pytest.raises(ValueError):
+                await s.receive(table("a", 1))
+
+    asyncio.run(run())
+
+
+def test_open_and_read_through_wire_sink():
+    from freefall.server.dispatch import WireSink
+    from freefall.types import Frame
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"])
+        sink = WireSink(s)
+        frame = s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+
+        async def reply(key, kind, timeout, cmds):
+            item, = cmds
+            if key == "open":
+                assert s.opening_window == key
+                await s.receive(table(key, 2))
+                return dict(ok=True, observed=dict(open="app", opened_app="org.demo"))
+            assert item["collection"]["count"] == 20
+            assert item["line"] == "inspect 1 2 100 80"
+            return dict(ok=True, observed=dict(rows=[["歌名", "3万"], [123]]))
+
+        s.request = reply
+        s.cmd_id = "open"
+        result = await sink.execute(LineParser().feed('open "QQ音乐"\n')[0], frame)
+        assert result.opened_app == "org.demo" and s.opening_window is None
+        s.cmd_id = "read"
+        cmd, = LineParser(window_reads=True).feed(LINE)
+        result = await sink.execute(cmd, s.ring.push(Frame(b"", 128, 96, s.clock.now())))
+        assert not result.error and sink.collected == [["歌名", "3万"]]
+
+    asyncio.run(run())
+
+
+def test_window_turns_wait_for_rows_before_done(monkeypatch, tmp_path):
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+    from io import BytesIO
+    from PIL import Image
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"])
+        out = BytesIO()
+        Image.new("RGB", (128, 96)).save(out, "JPEG")
+
+        def push():
+            return s.ring.push(Frame(out.getvalue(), 128, 96, s.clock.now()))
+        push()
+        model = FakeProvider(script=['open "QQ音乐"\nclick 4 4\n', LINE + 'done "too early"\n', 'done "ok"\n'])
+        b = s.brain(model=model)
+        b.cfg.replan_check = False
+        b.cfg.max_turns = 3
+        b.cfg.verify_done = False
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            item, = data["cmds"]
+            sent.append(item["line"])
+            if item["line"].startswith("open"):
+                await s.receive(table(key, 2))
+                push()
+                return dict(ok=True, observed=dict(open="app", opened_app="org.demo"))
+            if item.get("collection"):
+                return dict(ok=True, observed=dict(rows=[["歌曲", "3万"]]))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await b.run("用QQ音乐读取列表")
+        assert sent == ['open "QQ音乐"', 'inspect 1 2 100 80', 'done "ok"'], (result, sent)
+        assert "3万" in model.calls[-1]["messages"][-1].content
+
+    asyncio.run(run())
+
+
+def test_overlapping_zooms_ask_for_new_strategy_then_stop(monkeypatch, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"], target_app="org.demo")
+        out = BytesIO()
+        Image.new("RGB", (128, 96)).save(out, "JPEG")
+        s.ring.push(Frame(out.getvalue(), 128, 96, s.clock.now()))
+        await s.receive(table("", 1))
+        script = [f"inspect {n} 12 40 20" for n in range(5, 11)]
+        script.insert(3, "wait 1")
+        model = FakeProvider(script=script)
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = False
+        brain.cfg.max_turns = 8
+        s.request = AsyncMock(return_value=dict(ok=True))
+        brain._settle = AsyncMock()
+        result = await brain.run("读取点赞数")
+        assert result.status == "stuck" and result.turns == 6
+        assert "Stop using inspect" in model.calls[3]["messages"][-1].content
+        assert "多次放大" in result.stuck_reason
+
+    asyncio.run(run())
+
+
+def test_region_progress_and_new_rows_reset_zoom_guard():
+    from PIL import Image
+    from freefall.brain.loop import WindowInspections
+
+    image = Image.new("RGB", (128, 96))
+    guard = WindowInspections()
+    for turn in range(1, 7):
+        guard.observe(turn, (10 * turn, 0, 10 * turn + 8, 8), image)
+    assert guard.repeats == 1
+    for turn in (7, 7, 8):
+        guard.observe(turn, (10, 0, 18, 8), image)
+    assert guard.repeats == 3
+    guard.observe(9, (10, 0, 18, 8), Image.new("RGB", image.size, "white"))
+    assert guard.repeats == 1
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"])
+        brain = s.brain()
+        cmd, = LineParser(window_reads=True).feed(LINE)
+        brain.window_inspections = guard
+        brain.remember_window_rows(cmd, [["歌曲", "3万"]])
+        assert brain.window_inspections.repeats == 0
+        brain.window_inspections = guard
+        brain.remember_window_rows(cmd, [["歌曲", "3万"]])
+        assert brain.window_inspections.repeats == 1
+
+    asyncio.run(run())
+
+
+def test_unbound_read_recovers_with_open_and_fresh_selection(monkeypatch, tmp_path):
+    from io import BytesIO
+    from PIL import Image
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"])
+        out = BytesIO()
+        Image.new("RGB", (128, 96)).save(out, "JPEG")
+        s.ring.push(Frame(out.getvalue(), 128, 96, s.clock.now()))
+        model = FakeProvider(script=[
+            'note "search results visible"\n' + LINE + 'done "too early"\n',
+            'open "QQ音乐"\nclick 99 40\n',
+            LINE.replace("1 2 100 80", "9 8 80 60"),
+            'done "ok"',
+        ])
+        b = s.brain(model=model)
+        b.cfg.replan_check = False
+        b.cfg.max_turns = 4
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            item, = data["cmds"]
+            sent.append(item["line"])
+            if item["line"].startswith("open"):
+                await s.receive(table(key, 2))
+                s.ring.push(Frame(out.getvalue(), 128, 96, s.clock.now()))
+                return dict(ok=True, observed=dict(open="app", opened_app="org.demo"))
+            if item.get("collection"):
+                assert item["frame_seq"] == 2
+                return dict(ok=True, observed=dict(rows=[["歌曲", "3万"]]))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await b.run("用QQ音乐读歌名和点赞量")
+        assert result.status == "done", (sent, result.error, result.summary)
+        assert sent == ['note "search results visible"', 'open "QQ音乐"', 'inspect 9 8 80 60', 'done "ok"']
+        prompts = [c["messages"][0].content for c in model.calls]
+        assert "collect_list" not in prompts[0] and "No window is bound" in prompts[1]
+        assert "collect_list" in prompts[2] and "3万" in model.calls[3]["messages"][-1].content
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fixed, reply", [(False, LINE), (False, "<tool_call>"), (True, LINE)])
+def test_invalid_window_turns_stop_before_budget(monkeypatch, tmp_path, fixed, reply):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"], target_app="org.demo" if fixed else "")
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        model = FakeProvider(script=[reply] * 6)
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = False
+        brain.cfg.max_turns = 60
+        brain._settle = AsyncMock()
+        s.request = AsyncMock()
+        result = await brain.run("用QQ音乐读歌名和点赞量")
+        assert result.status == "stuck" and result.turns == 3
+        s.request.assert_not_called()
+        if fixed:
+            assert "wait 500" in model.calls[1]["messages"][-1].content
+            assert "No window is bound" not in model.calls[1]["messages"][0].content
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("first_target", ["", " #3"])
+def test_new_note_replans_multiline_on_new_table_without_confirmation(monkeypatch, tmp_path, first_target):
+    from brain_host import as_brain_host
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"], platform="macos", confirmations=False)
+        s.bound_window = "notes"
+
+        async def push(seq, editor):
+            data = json.loads(table("notes", seq))
+            data["data"]["elements"] = [
+                dict(n=6, title="新建备忘录", role="AXButton", x=35, y=5, w=15, h=10),
+                dict(n=editor, title="正文", role="AXTextArea", x=50, y=24, w=70, h=60),
+            ]
+            await s.receive(json.dumps(data))
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+
+        await push(1, 3)
+        body = json.dumps(("A" * 29 + "\n") * 20 + "B" * 8)
+        model = FakeProvider(script=[
+            f'click 40 8\ntype{first_target} {body}\ndone "premature"',
+            f'type #4 {body}\ndone "premature"',
+            'done "ok"',
+        ])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = False
+        brain.cfg.max_turns = 3
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            assert kind == "computer.commands", kind
+            item, = data["cmds"]
+            sent.append(item)
+            if item["line"].startswith("click"):
+                await push(2, 4)
+            elif item["line"].startswith("type"):
+                await push(3, 4)
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("把歌曲写入新建备忘录")
+        assert result.status == "done", (sent, result.error)
+        assert [item["line"] for item in sent] == ["click 40 8", f"type #4 {body}", 'done "ok"']
+        assert sent[1]["element"] == {"table": "t2", "n": 4}
+        assert sent[1]["frame_seq"] == 2
+        assert "Do not create another note" in model.calls[1]["messages"][-1].content
+
+    asyncio.run(run())
+
+
+def test_window_editor_keeps_confirmation_policy(monkeypatch):
+    from brain_host import as_brain_host
+    from freefall.commands import parse_line
+    from freefall.elements import ElementTable
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        for confirmations, name, expected in (
+            (False, "正文", "allow"), (True, "正文", "confirm"), (False, "Password", "confirm"),
+        ):
+            s = await session(capabilities=["window.read.v1"], platform="macos", confirmations=confirmations)
+            brain = s.brain()
+            elements = ElementTable("t2", 2, 128, 96, {
+                4: dict(title=name, role="AXTextArea", x=50, y=24, w=70, h=60),
+            })
+            cmd = parse_line('type #4 "A\\nB"', elements=elements)
+            verdict = await brain.gate.assess(cmd, None, "write a note", **brain._plan(cmd))
+            assert brain.gate.ordered_verdict(cmd, verdict).action == expected
+
+    asyncio.run(run())

@@ -36,6 +36,7 @@ written inside it never run.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Union
@@ -780,6 +781,8 @@ class LineParser:
     elements: Any = None  # the element table shown to the model this turn
     named: bool = False  # read press "Name" as a named press (the planner's brain only)
 
+    window_reads: bool = False
+
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
             raise ValueError(f"unknown coordinate space {self.space!r}; use one of {COORDINATE_SPACES}")
@@ -825,6 +828,28 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
+        # A negotiated list read is a read-only inspection. Reuse the normal
+        # rectangle parser, grid conversion and safety pipeline. The client
+        # receives structured options separately from the normalized line.
+        collection = None
+        if self.window_reads and stripped.startswith("collect_list "):
+            parts = stripped.split(maxsplit=5)
+            try:
+                collection = json.loads(parts[5])
+                count = collection["count"]
+                fields = collection["fields"]
+                if not (
+                    type(count) is int and 1 <= count <= 30
+                    and isinstance(fields, list) and 1 <= len(fields) <= 6
+                    and all(isinstance(k, str) and k.isprintable() and k.strip() and len(k) <= 24 for k in fields)
+                    and len(set(fields)) == len(fields) and set(collection) == {"count", "fields"}
+                    and all(k.isascii() and k.isdigit() and len(k) <= 5 for k in parts[1:5])
+                ):
+                    raise ValueError
+            except (IndexError, KeyError, TypeError, ValueError, RecursionError):
+                self.count += 1
+                return [Rejected(stripped, "collect_list X Y W H needs count 1-30 and 1-6 field names", self.count - 1)]
+            line = "inspect " + " ".join(parts[1:5])
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
             p = parse_line(
@@ -836,6 +861,9 @@ class LineParser:
             p = parse_line(
                 line, width=self.width, height=self.height, index=self.count, elements=self.elements, named=self.named
             )
+        if collection is not None and isinstance(p, Command):
+            p.args["collection"] = collection
+            p.source = stripped
         if p is None:
             if stripped:
                 self.prose.append(stripped)

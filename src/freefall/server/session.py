@@ -548,6 +548,9 @@ class Session:
         self.decider_fallback_said: str | None = None
         # The same for a refused risk question (decider_refused).
         self.decider_refused_said: str | None = None
+        self.window_tools = False
+        self.opening_window = None
+        self.bound_window = None
         # What the client's frames show: "screen" (the whole display, the
         # default) or "app" (Private mode: only target_app's windows, masked
         # and cropped). The pointer lane needs "app": it never sees the whole
@@ -765,6 +768,12 @@ class Session:
         # Clients from before capture modes limited capture to the target app.
         # ("app" without a target app: the client captures nothing.)
         self.capture_mode = capture or ("app" if self.target_app else "screen")
+        # Fixed targets stay fixed. Dynamic binding only narrows an
+        # explicitly consented screen session, never a private capture.
+        self.window_tools = (
+            "window.read.v1" in self.capabilities and self.mode == "drive" and not self.local
+            and "live" not in self.capabilities and (bool(self.target_app) or self.capture_mode == "screen")
+        )
         asked = data.get("confirmations")
         if asked is True:
             self.confirmations = True  # anyone may ask for confirmations
@@ -803,6 +812,7 @@ class Session:
             # The app says that only the voice goes to a company when its
             # brain reports this (public #2045).
             screen_local=egress.screen_stays_local(self.cfg),
+            **({"window_read": True} if self.window_tools else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"drive_ask": True} if "drive.ask" in self.capabilities else {}),
             **({"target_switch": True} if "target.switch" in self.capabilities else {}),
@@ -1318,6 +1328,21 @@ class Session:
                 # that reads the app it works in (PROTOCOL.md, takes_tables).
                 if not self.takes_tables:
                     raise ValueError("element tables need a client with a target app or screen capture")
+                if self.window_tools and not self.target_app:
+                    # The first table must belong to an outstanding open.
+                    # Even two windows of identical dimensions have distinct ids.
+                    key = d.get("window_cmd")
+                    if (not self.window_tools or self.mode != "drive" or not key
+                            or key not in (self.opening_window, self.bound_window)):
+                        raise ValueError("element tables need a client with a target app")
+                    if key != self.bound_window:
+                        # Frames can still arrive from the previous window until the
+                        # first full table for this open replaces it atomically.
+                        from ..elements import parse_table
+
+                        self.elements.put(parse_table(d))
+                        self.bound_window = key
+                        return
                 self.elements.receive(d)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
@@ -1388,8 +1413,7 @@ class Session:
         )
 
     def describe_mcp(self, t):
-        """`describe` plus `outcome`, for MCP clients only (the app's
-        task.updated schema stays as it is): how a finished task ended.
+        """`describe` plus `outcome`, for MCP and negotiated window clients: how a finished task ended.
         "needs_input" when its last run ended on a question to the user (a
         say line, public #1164): the caller should bring the question back,
         not read the task as done. "completed", "stopped", and None while it
@@ -1419,7 +1443,7 @@ class Session:
                 routine = t.id == completed and candidate is not None
                 if not routine and self._published_tasks.get(t.id) == version:
                     continue
-                data = self.describe(t)
+                data = self.describe_mcp(t) if self.window_tools else self.describe(t)
                 if routine and data["state"] == "done":
                     # Always sent, even when "done" already went out without it.
                     data["routine"] = candidate.payload()
@@ -1444,7 +1468,7 @@ class Session:
         adds the text and controls of one app on it. Never a local session."""
         if self.local:
             return False
-        return bool(self.target_app) or (self.capture_mode == "screen" and "ax.elements" in self.capabilities)
+        return bool(self.target_app) or (self.capture_mode == "screen" and (self.window_tools or "ax.elements" in self.capabilities))
 
     def pointer(self):
         """The pointer lane, only for a remote client capturing one target app
@@ -1506,6 +1530,7 @@ class Session:
                 guide=guide,
                 platform=self.platform,
                 app_client=not self.local,
+                window_tools=("fixed" if self.target_app else "dynamic") if self.window_tools and self.mode == "drive" else "",
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # Every app client but Private mode: the frame shows the whole

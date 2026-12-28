@@ -468,7 +468,8 @@ class WireSink(Executor):
             # posted: the keys would land in that app.
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
-            await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
+            rect = {k: v for k, v in cmd.args.items() if k != "collection"}
+            await s.emit("ink.draw", shape="rect", params=rect, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
             line=cmd.raw,  # a bare domain is its link already (as_sent)
@@ -478,6 +479,10 @@ class WireSink(Executor):
         )
         if self.drive_task is not None:
             item["task_id"] = self.drive_task[0]  # the app runs a Drive line only for the task it allowed
+        if cmd.verb == "inspect" and "collection" in cmd.args:
+            if not s.window_tools or not (s.target_app or s.bound_window) or s.mode != "drive":
+                return ExecResult(cmd, error="no bound window")
+            item["collection"] = cmd.args["collection"]
         if point := target(cmd, frame):
             item["target"] = point
         if cmd.verb == "open" and s.mode == "background" and getattr(s, "activate_open", False):
@@ -523,7 +528,14 @@ class WireSink(Executor):
             # after recovery this line still belongs to its pre-hold frame.
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
-        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        binding = cmd.verb == "open" and s.window_tools and not s.target_app
+        if binding:
+            s.opening_window = s.cmd_id
+        try:
+            reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        finally:
+            if binding:
+                s.opening_window = None
         if reply is None:
             # Sent, and the app never answered: it may have run. The planner is
             # told that, not "it failed", so it checks the screen instead of
@@ -572,6 +584,11 @@ class WireSink(Executor):
             # Typed, but the client could not read the text back (public #3454).
             why = observed.get("unverified")
             result.unverified = why if isinstance(why, str) and UNVERIFIED_CODE.fullmatch(why) else "unknown"
+        if "collection" in item and isinstance(observed, dict):
+            rows = observed.get("rows")
+            if isinstance(rows, list) and len(rows) <= 100:
+                self.collected = [row for row in rows if isinstance(row, list) and 0 < len(row) <= 24
+                                  and all(isinstance(v, str) and 0 < len(v) <= 180 for v in row)]
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
         if cmd.verb == "open":
@@ -1720,6 +1737,13 @@ class SessionBrain(Brain):
                 # takes the overlay back instead of leaving it on that target.
                 with suppress(Exception):
                     await s.emit("computer.safety.finished", cmd_id=s.cmd_id, withdrawn=True)
+        if cmd.verb == "inspect" and "collection" in cmd.args:
+            self.remember_window_rows(cmd, getattr(self.executor, "collected", []))
+            self.executor.collected = []
+        if cmd.verb == "open" and self.cfg.window_tools == "dynamic" and s.bound_window == s.cmd_id:
+            self.extra_images = []
+            self.table = None
+            self.feedback.append("Window changed. Use only the fresh frame and its element numbers.")
         timing.extra["cmd_id"] = s.cmd_id
         await self.report(timing)
         if timing.extra.get("repeat_skipped") and self._refused_line == cmd.as_written:
