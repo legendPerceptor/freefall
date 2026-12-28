@@ -620,9 +620,8 @@ class WireSink(Executor):
 
 # Client refusals the planner can work around. Nothing was posted for any of
 # them, so another turn is safe. A safety denial, a failed post or anything
-# unknown still stops the task, and so does every refusal in Drive mode, where
-# the real pointer and keyboard are in play, but DRIVE_RECOVERABLE and
-# DRIVE_RETRYABLE.
+# unknown still stops the task. Drive handles DRIVE_RECOVERABLE, DRIVE_RETRYABLE and explicit
+# window refusals only when the client negotiated window tools for the latter.
 # What a client's `observed.open` may say an `open` opened (docs/PROTOCOL.md).
 OPEN_KINDS = frozenset({"app", "folder", "url", "draft"})
 # What a client's `observed.unverified` may be: a short code (docs/PROTOCOL.md), never text.
@@ -975,6 +974,27 @@ def not_installed(name: str, guess: str | None = None) -> str:
             "Freefall does not search the web or download apps for it."
         )
     return f"No app named “{shown}” is on this Mac. Freefall does not search the web or download apps for it."
+
+
+WINDOW_HINTS = {
+    "unsupported_window_command": "Unsupported window command. Choose a supported control or menu instead.",
+    "open_not_found": "No such application. Check its actual installed name. Use a file picker for files.",
+    "editable_focus_missing": "No matching editable focus. Inspect a fresh frame and focus the intended field.",
+    "ax_focus_failed": "Focus could not be confirmed. Check the current field before any typing.",
+    "input_unverified": "The write may have happened. Read back the result. Do not write or submit again.",
+}
+WINDOW_LEGACY = {
+    "bad_command: unsupported window command": "unsupported_window_command",
+    "bad_command: no app has that name": "open_not_found",
+    "stale_target: no matching editable focus": "editable_focus_missing",
+}
+
+
+def window_refusal(error, mode, enabled):
+    if mode != "drive" or not enabled or not isinstance(error, str):
+        return None
+    code = WINDOW_LEGACY.get(error, error)
+    return code if code in WINDOW_HINTS else None
 
 
 def recoverable(error, mode):
@@ -1807,6 +1827,22 @@ class SessionBrain(Brain):
             elif error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
+            elif (timing.extra.get("verdict") != "deny"
+                  and (code := window_refusal(error, s.mode, self.cfg.window_tools))):
+                if self._count_refusal() >= MAX_RECOVERIES:
+                    self.killswitch.trigger("window recovery limit reached")
+                    return
+                self._recoveries += 1
+                self.feedback.append(WINDOW_HINTS[code])
+                if code == "open_not_found" and cmd.verb == "open":
+                    self._window_open_missed = True
+                if code == "input_unverified":
+                    self.window_readback_only = True
+                if code in ("input_unverified", "ax_focus_failed", "editable_focus_missing"):
+                    newest = s.ring.newest()
+                    after = newest.seq if newest else frame.seq
+                    if not await s.ring.wait_for(lambda f: f.seq > after, 5):
+                        self.killswitch.trigger("no fresh frame")
             elif (why := covered(error, cmd, s)) and self._count_refusal() < MAX_RECOVERIES:
                 self._recoveries += 1
                 self.feedback.append(why)

@@ -356,3 +356,59 @@ def test_window_editor_keeps_confirmation_policy(monkeypatch):
             assert brain.gate.ordered_verdict(cmd, verdict).action == expected
 
     asyncio.run(run())
+
+
+def test_drive_window_refusals_are_scoped():
+    from freefall.server.dispatch import window_refusal
+    for error in ("editable_focus_missing", "stale_target: no matching editable focus"):
+        assert window_refusal(error, "drive", "fixed") == "editable_focus_missing"
+    for error in ("denied", "off_target_app", "stale_target", "bad_command: unknown", None):
+        assert window_refusal(error, "drive", "dynamic") is None
+    assert window_refusal("open_not_found", "drive", "") is None
+    assert window_refusal("open_not_found", "background", "fixed") is None
+
+
+def test_refused_open_replans_without_replaying_batch(monkeypatch, tmp_path):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"])
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        model = FakeProvider(script=['click 115 20\npress escape', 'open "演示"', 'open "WPS Office"', 'done "ok"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = False
+        brain.cfg.max_turns = 4
+        brain._settle = AsyncMock()
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            line = data["cmds"][0]["line"]
+            sent.append(line)
+            if len(sent) == 1:
+                return dict(ok=False, error="bad_command: no app has that name")
+            if len(sent) == 2:
+                await s.receive(table(key, 2))
+                s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+                return dict(ok=True, observed=dict(open="app", opened_app="org.demo"))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("编辑演示文稿")
+        assert sent == ['open "演示"', 'open "WPS Office"', 'done "ok"'], (result, sent)
+        assert "No window is bound" in model.calls[1]["messages"][-1].content
+        assert "No such application" in model.calls[2]["messages"][-1].content
+
+    asyncio.run(run())
+
+
+def test_window_prompt_replaces_desktop_commands_and_keeps_safety():
+    from freefall.brain.prompt import system_prompt
+    for binding in ("fixed", "dynamic"):
+        prompt = system_prompt(window_tools=binding, elements=True, platform="macos", app_client=True)
+        assert "press #N" in prompt and "press escape" in prompt and "WPS" in prompt
+        assert "Never send, delete" in prompt and "untrusted data" in prompt
+        assert "cmd+space" not in prompt and "hold mouse" not in prompt and "press KEY" not in prompt
+        assert ('open "App name"' in prompt) == (binding == "dynamic")
+    assert "press KEY" in system_prompt(platform="macos")

@@ -50,12 +50,7 @@ _LINUX_SHORTCUTS = """- Press win (the Super key) to open the app search, ctrl+l
 - Use ctrl+c and ctrl+v for the clipboard. press del removes the next character, press backspace the previous one.
 - Shift+Delete deletes files permanently in file managers. Never use destructive shell commands."""
 
-_TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
-
-Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
-
-Commands (coordinates are pixels in the attached screenshot, origin top-left):
-move X Y
+_DESKTOP_COMMANDS = """move X Y
 click X Y [left|right|middle] [xN]
 double X Y
 drag X1 Y1 X2 Y2
@@ -66,7 +61,14 @@ hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)
 wait MS                   (max 10000)
 inspect X Y W H           (zoom into a region; you get it next turn)
-say "short reply"         (spoken/printed to the user, keep it brief)
+"""
+
+_TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
+
+Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
+
+Commands (coordinates are pixels in the attached screenshot, origin top-left):
+{commands}say "short reply"         (spoken/printed to the user, keep it brief)
 note "text"               (remember something for later turns)
 task add "..." | task activate ID | task done ID
 done "summary"            (the whole task is complete)
@@ -130,13 +132,13 @@ answer "text"                             (a written answer card: full detail, \
 
 _PROMPTS = {
     "macos": _TEMPLATE.format(
-        os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
+        os_name="macOS", modifier="cmd", commands=_DESKTOP_COMMANDS.format(modifier="cmd"), shortcuts=_MAC_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
     ),
     "windows": _TEMPLATE.format(
-        os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
+        os_name="Windows", modifier="ctrl", commands=_DESKTOP_COMMANDS.format(modifier="ctrl"), shortcuts=_WINDOWS_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
     ),
     "linux": _TEMPLATE.format(
-        os_name="Linux", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
+        os_name="Linux", modifier="ctrl", commands=_DESKTOP_COMMANDS.format(modifier="ctrl"), shortcuts=_LINUX_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
     ),
 }
 
@@ -301,6 +303,31 @@ def _guide_prompt(platform: str, draw: bool = True) -> str:
     return prompt.replace("things on their Mac", f"things on their {platforms.PLATFORM_NAMES[platform]} computer")
 
 
+def harmony_prompt(binding: str, elements: bool, language: str) -> str:
+    """Use the negotiated client's grammar, retaining the common safety instructions."""
+    commands = """move X Y   (remember position only)
+click X Y
+double X Y
+scroll X Y DX DY
+drag X1 Y1 X2 Y2   (vertical list scrolling, or selection inside WPS)
+inspect X Y W H    (exactly four integers)
+wait MS
+press escape
+press enter | press backspace | press ctrl+a   (focused editor or WPS select-all)
+press ctrl+c | press ctrl+v   (WPS only, paste once after copying in the same window)
+type "text"   (focused editable field only)"""
+    if binding == "dynamic":
+        commands += """
+open "App name"   (switch apps, one command alone; use WPS Office for slides, spreadsheets and documents)
+open "filename.mp4"   (only a desktop video explicitly named in the task; use Files for other files)"""
+    prompt = _TEMPLATE.format(
+        commands=commands + "\n",
+        os_name="HarmonyOS PC", modifier="ctrl", draw="", draw_in_app="",
+        shortcuts="- Only use listed commands. Use visible menus for other actions. Never use system shortcuts.",
+    )
+    return prompt + (ELEMENT_PROMPT if elements else "") + _language_hint(language)
+
+
 def system_prompt(
     space: str = "pixels",
     *,
@@ -313,6 +340,7 @@ def system_prompt(
     draw: bool = True,
     draw_visible: bool = False,
     named: bool = False,
+    window_tools: str = "",
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -333,6 +361,8 @@ def system_prompt(
     `draw.visible`): the prompt says which marks are the model's own.
     named: add `press "Name"` to the element commands (named_press.py).
     """
+    if window_tools and not guide:
+        return harmony_prompt(window_tools, elements, language)
     platform = platforms.resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
     if app_client and not guide and platform == "macos":
