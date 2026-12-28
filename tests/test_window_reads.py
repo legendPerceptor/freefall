@@ -960,3 +960,76 @@ def test_screen_observes_progress_without_window_receipts(monkeypatch, tmp_path,
         assert "panel opens" in last and "Original object" in last
         assert result.status == "done"
     asyncio.run(run())
+
+
+def test_progress_distinguishes_copy_and_paste_receipts_without_storing_contents():
+    from freefall.act.executor import ExecResult
+    from freefall.brain.window_progress import TaskProgress
+    from freefall.commands import parse_line
+
+    memory = TaskProgress()
+    def send(line, via="window-press", error=None):
+        cmd = parse_line(line)
+        memory.record({}, [(cmd, ExecResult(cmd, via=via, error=error, posted_t=0.0))])
+        return memory.context()["transfer"]
+
+    assert send("press ctrl+c", "fuyao-exec") == "copy_sent"
+    assert send("press ctrl+c", error="copy_unverified") == "copy_failed"
+    assert send("press ctrl+c") == "copy_confirmed"
+    assert send('type "sensitive input"') == "copy_confirmed"
+    assert "sensitive input" not in str(memory.context())
+    assert send("press escape") == "source_changed"
+    assert send("press ctrl+c") == "copy_confirmed"
+    assert send('open "Other"') == "source_changed"
+    assert send("press ctrl+v", error="stale_target") == "paste_unconfirmed"
+    assert send("press ctrl+v") == "paste_sent"
+    assert not TaskProgress().context()
+
+
+def test_transfer_survives_navigation_until_verified(monkeypatch, tmp_path):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.example")
+
+        async def publish():
+            await s.receive(json.dumps(dict(type="client.state", data=dict(frontmost_app="org.example"))))
+        await publish()
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        def plan(remaining, judge="success"):
+            return "plan " + json.dumps(dict(remaining=remaining, intent="transfer", expect="visible result",
+                                             judge=judge, evidence="selection visible")) + "\n"
+
+        model = FakeProvider(script=[
+            plan("copy, choose destination, paste, check", "initial") + "click 40 20\npress ctrl+c",
+            plan("choose destination, paste, check") + "click 80 40",
+            'done "premature"',
+            plan("paste, check") + "click 75 50\npress ctrl+v",
+            plan("none") + 'done "verified"',
+        ])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 5
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item["line"])
+            asyncio.get_running_loop().call_later(0.02, lambda: asyncio.create_task(publish()))
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+            return dict(ok=True, observed=dict(via="window-press" if sent[-1].startswith("press") else "window-click"))
+
+        s.request = reply
+        result = await brain.run("Copy the selected range to a new page")
+        assert sent == ["click 40 20", "press ctrl+c", "click 80 40", "click 75 50", "press ctrl+v",
+                        'done "verified"'], (sent, result)
+        contexts = [call["messages"][-1].content for call in model.calls]
+        assert "copy_confirmed" in contexts[2] and "choose destination, paste, check" in contexts[2]
+        assert "Unfinished steps" in contexts[3]
+        assert "paste_sent" in contexts[4] and result.status == "done"
+    asyncio.run(run())

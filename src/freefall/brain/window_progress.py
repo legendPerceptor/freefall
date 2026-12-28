@@ -98,3 +98,69 @@ class WindowProgress:
         if repeated or visits >= 3:
             return "warn", ("The same window and actions recurred. Check whether the goal is already visible. "
                             "If yes, done with the observed result. Otherwise try a different route or explain the blocker.")
+
+
+class TaskProgress:
+    """Task-local planner memory. Never retain typed text or clipboard contents."""
+
+    def __init__(self):
+        self.remaining = ""
+        self.receipts = deque(maxlen=4)
+        self.transfer = ""
+
+    def completion_error(self, plan):
+        remaining = plan.get("remaining", self.remaining)
+        if remaining and remaining.casefold() != "none":
+            return 'Unfinished steps remain. Verify the whole goal before reporting remaining="none".'
+        return None
+
+    def record(self, plan, results):
+        # Predictions never stand in for dispatch receipts. Read-only turns keep
+        # the last known work list, even if a later reply omits plan metadata.
+        remaining = plan.get("remaining", "")
+        if remaining and remaining.casefold() != "none":
+            self.remaining = remaining
+        batch = []
+        for cmd, result in results:
+            key = cmd.raw.lower() if cmd.verb == "press" else ""
+            copy = key in ("press ctrl+c", "press cmd+c")
+            paste = key in ("press ctrl+v", "press cmd+v")
+            verb = "copy selection" if copy else "paste" if paste else cmd.verb
+            ok = not result.error and result.posted_t is not None
+            batch.append(verb + (" acknowledged" if ok else " not confirmed"))
+            if copy:
+                if not ok:
+                    self.transfer = "copy_failed"
+                elif result.via == "window-press":
+                    self.transfer = "copy_confirmed"
+                else:
+                    self.transfer = "copy_sent"
+            elif paste:
+                self.transfer = "paste_sent" if ok else "paste_unconfirmed"
+            elif cmd.verb == "copy" or key in ("press ctrl+x", "press cmd+x"):
+                self.transfer = "source_changed"
+            elif self.transfer and ((cmd.verb == "open" and ok) or result.opened_app
+                                    or key in ("press escape", "press esc")):
+                self.transfer = "source_changed"
+        if batch:
+            self.receipts.append(batch[:24])
+
+    def context(self):
+        state = {}
+        if self.remaining:
+            state["remaining (previous plan, verify)"] = self.remaining
+        if self.receipts:
+            state["recent batches (acknowledgement is not proof of effect)"] = list(self.receipts)
+        if self.transfer:
+            state["transfer"] = self.transfer
+            state["check"] = {
+                "copy_confirmed": "Clipboard change confirmed, contents unknown. If transfer requested, verify the "
+                                  "destination in the same window, paste once with press ctrl+v, then verify the result.",
+                "copy_sent": "Copy shortcut sent only. Check the source selection and copy indicator before pasting. "
+                             "If transfer requested and confirmed, select the destination, paste once and verify.",
+                "copy_failed": "Copy not confirmed. Do not paste stale clipboard contents. Recheck source and selection.",
+                "paste_sent": "Paste sent. Inspect destination for requested content. Do not paste again to verify.",
+                "paste_unconfirmed": "Paste uncertain. Check destination before any retry. Avoid duplicate writes.",
+                "source_changed": "Clipboard or window context changed. Do not rely on the earlier copy.",
+            }[self.transfer]
+        return state
