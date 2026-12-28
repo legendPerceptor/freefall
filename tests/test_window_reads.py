@@ -875,3 +875,43 @@ def test_batch_judgment_uses_existing_turn_and_rejects_unverified_done(monkeypat
             assert "Original label" in model.calls[2]["messages"][-1].content
         assert "marked control" in model.calls[1]["messages"][-1].content
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("error", ["open_requires_app", "open_not_found", "open_ambiguous"])
+def test_document_miss_keeps_window_binding_required(monkeypatch, tmp_path, error):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"])
+        s.state["window_candidate"] = "Example Editor"
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        model = FakeProvider(script=['open "data.xlsx"', 'click 25 30', 'open "Example Editor"', 'done "verified"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 4
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            line = data["cmds"][0]["line"]
+            sent.append(line)
+            if len(sent) == 1:
+                return dict(ok=False, error=error)
+            if len(sent) == 2:
+                await s.receive(table(key, 2))
+                s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+                return dict(ok=True, observed=dict(open="app", opened_app="org.demo"))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Review data.xlsx")
+        assert sent == ['open "data.xlsx"', 'open "Example Editor"', 'done "verified"'], (result, sent)
+        assert "Example Editor" in model.calls[0]["messages"][-1].content
+        reason = "Multiple applications match" if error == "open_ambiguous" else "No active document matched"
+        assert reason in model.calls[1]["messages"][-1].content
+        assert not brain._window_open_missed
+    asyncio.run(run())

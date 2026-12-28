@@ -1015,6 +1015,9 @@ WINDOW_DETAILS = {
     "element_identity_or_bounds_changed": "The original control moved or disappeared. Check its new label and position.",
 }
 WINDOW_HINTS = {
+    "open_ambiguous": "Multiple applications match. Use the full application label or ask which app to use.",
+    "open_requires_app": "No active document matched. Open its application by name, never the file path. "
+                         "Check the foreground hint against the screenshot. Do not use desktop input.",
     "field_not_empty": "Field already populated. Check if the goal is met and keep existing text unless replacement was requested.",
     "copy_unverified": "Copy could not be confirmed. Do not paste. Check selection and the source window.",
 
@@ -1880,7 +1883,14 @@ class SessionBrain(Brain):
                 if error == "bad_command: no app has that name":
                     error = "open_not_found"
                 if error_code(error) == "open_not_found":
-                    self._window_open_missed = True
+                    # Older clients also used open_not_found for rejected paths.
+                    name = cmd.args.get("text", "").strip().lower()
+                    if ("/" in name or "\\" in name or name.endswith((
+                            ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf",
+                            ".txt", ".md", ".jpg", ".jpeg", ".png", ".mov", ".mkv", ".avi", ".mp4"))):
+                        error = "open_requires_app"
+                    else:
+                        self._window_open_missed = True
             if timing.extra.get("focus_not_text") and self._count_refusal() < MAX_RECOVERIES:
                 # A type line refused because the focus read named a button or
                 # another control that takes no text (Brain._refuse_not_text):
@@ -2366,6 +2376,8 @@ class SessionBrain(Brain):
             self._window_actions = []
             self._window_focus_failed = False
             self._window_scope = sink.s.target_app or sink.s.bound_window
+            candidate = sink.s.state.get("window_candidate")
+            self._window_candidate = candidate if isinstance(candidate, str) and candidate.isprintable() else ""
             self._window_observation = None
             said_start = len(self.said)
         result = await super()._turn(turn)
