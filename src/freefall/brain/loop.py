@@ -8773,6 +8773,15 @@ Only report or transfer values supported by those rows. If short, report the sho
                         self.feedback.append("The next action was not sent. Check the fresh frame before deciding whether it is still necessary.")
                         self._log("window_plan_boundary", previous=previous_action.verb, next=p.verb)
                         continue
+                    if (chain and getattr(self, "_window_observation", None)
+                            and self._window_progress.needs_focus_frame(self._window_scope, planned_keys, p.verb)):
+                        done_queued = True
+                        self.feedback.append(
+                            "Typing withheld after a focus failure here. Check the new frame. "
+                            "If the intended editor is focused, type alone using its current field number."
+                        )
+                        self._log("window_focus_boundary", turn=turn)
+                        continue
                     planned_keys.append(action_key(p))
                     if (getattr(self, "_window_observation", None)
                             and self._window_progress.blocked(*self._window_observation, planned_keys)):

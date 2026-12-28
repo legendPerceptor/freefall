@@ -1033,3 +1033,67 @@ def test_transfer_survives_navigation_until_verified(monkeypatch, tmp_path):
         assert "Unfinished steps" in contexts[3]
         assert "paste_sent" in contexts[4] and result.status == "done"
     asyncio.run(run())
+
+
+def test_failed_focus_splits_only_the_same_targets_linked_write():
+    from freefall.brain.window_progress import WindowProgress
+    from freefall.types import Frame
+
+    progress = WindowProgress()
+    frame = Frame(b"", 128, 96, 0)
+    click = ("click", None, (8, 3), "")
+    write = ("type", None, (0, 0), "")
+    assert not progress.needs_focus_frame("a", [click], "type")
+    progress.record("a", frame, None, [click, write], True)
+    assert progress.needs_focus_frame("a", [click], "type")
+    assert progress.needs_focus_frame("a", [click], "el_type")
+    assert not progress.needs_focus_frame("a", [], "type")
+    assert not progress.needs_focus_frame("a", [click], "click")
+    assert not progress.needs_focus_frame("a", [("click", None, (10, 7), "")], "type")
+    assert not progress.needs_focus_frame("b", [click], "type")
+    progress.record("a", frame, None, [click], False)
+    progress.record("a", frame, None, [write], False)
+    assert not progress.needs_focus_frame("a", [click], "type")
+
+
+def test_focus_retry_observes_a_new_frame_before_typing(monkeypatch, tmp_path):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"],
+                          target_app="org.demo", confirmations=False)
+
+        def push():
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+
+        push()
+        pair = 'click 60 25\ntype "abc"'
+        model = FakeProvider(script=[pair, pair, 'type "abc"', 'done "verified"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 4
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            item, = data["cmds"]
+            sent.append(item)
+            if len(sent) == 2:
+                asyncio.get_running_loop().call_later(0.05, push)
+                return dict(ok=False, error="editable_focus_missing",
+                            observed=dict(error_detail="focus_not_editable"))
+            push()
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Enter abc in the search box")
+        assert [(c["turn_id"], c["line"]) for c in sent[:4]] == [
+            (1, "click 60 25"), (1, 'type "abc"'), (2, "click 60 25"), (3, 'type "abc"')
+        ], (sent, result)
+        assert "not an editor" in model.calls[1]["messages"][-1].content
+        assert "after_cmd" in sent[1] and "after_cmd" not in sent[3]
+        assert sent[3]["frame_seq"] > sent[2]["frame_seq"]
+
+    asyncio.run(run())

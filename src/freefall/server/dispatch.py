@@ -1004,6 +1004,22 @@ def not_installed(name: str, guess: str | None = None) -> str:
 
 
 WINDOW_DETAILS = {
+    "focus_unavailable": "No input focus reported. Check the new screen for an editor before typing.",
+    "focus_not_editable": "The focused control is not an editor. Locate the actual input inside it.",
+    "focus_protected": "Protected field. Do not try another way to enter text.",
+    "focus_outside_window": "Focus left this window. Check the intended window before continuing.",
+    "focus_id_missing": "The focused editor has no stable identity. Do not guess the field.",
+    "focus_not_in_table": "The editor is not in the live table. Inspect a new frame before typing.",
+    "focus_not_in_frame": "The editor was not in the decision frame. Locate it on the fresh frame.",
+    "focus_ambiguous": "Multiple editors share this identity. Do not guess the target.",
+    "focus_other_editor": "Focus belongs to a different field. Check the target label.",
+    "write_precondition_changed": "The write was not issued. Check the current value and focus first.",
+    "write_ack_missing": "Write acknowledgement missing. Only inspect the result. Do not submit.",
+    "readback_mismatch": "The readback did not match. Do not repeat the write.",
+    "clipboard_unchanged": "Clipboard unchanged. Check the selection before copying again.",
+    "clipboard_owner_pending": "Clipboard owner unavailable. Do not paste.",
+    "clipboard_owner_mismatch": "Clipboard ownership is unconfirmed. Do not paste.",
+    "clipboard_version_changed": "Clipboard changed more than once. Do not paste.",
     "missing_plan_frame": "No matching decision image. Read the current frame.",
     "window_not_focused": "The window is not focused. Verify the active window.",
     "frame_before_action": "That frame predates the last action. Check its result first.",
@@ -1937,7 +1953,8 @@ class SessionBrain(Brain):
                 self.feedback.append(WINDOW_HINTS[code])
                 if code == "input_unverified":
                     self.window_readback_only = True
-                if code in ("input_unverified", "ax_focus_failed", "editable_focus_missing", "completion_unverified"):
+                if code in ("input_unverified", "ax_focus_failed", "editable_focus_missing", "completion_unverified",
+                            "field_not_empty", "copy_unverified"):
                     newest = s.ring.newest()
                     after = newest.seq if newest else frame.seq
                     if not await s.ring.wait_for(lambda f: f.seq > after, 5):

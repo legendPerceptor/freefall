@@ -51,6 +51,12 @@ class WindowProgress:
         self.history = deque(maxlen=20)
         self.focus_failures = deque(maxlen=10)
         self.scope = None
+        self.failed_focus_target = None
+
+    def needs_focus_frame(self, scope, prefix, verb):
+        """After a failed click+type, separate only that target's next write."""
+        return bool(scope and scope == self.scope and prefix and verb in ("type", "el_type")
+                    and prefix[-1] == self.failed_focus_target)
 
     def blocked(self, scope, frame, table, prefix):
         if not scope or scope != self.scope:
@@ -68,9 +74,13 @@ class WindowProgress:
             self.history.clear()
             self.focus_failures.clear()
             self.scope = scope
+            self.failed_focus_target = None
         if not scope or not actions:
             return
         if focus_failed:
+            if (len(actions) >= 2 and actions[-1][0] in ("type", "el_type")
+                    and actions[-2][0] in ("click", "el_press")):
+                self.failed_focus_target = actions[-2]
             self.history.clear()
             self.focus_failures.append((layout_key(table), tuple(actions), thumbnail(frame.jpeg)))
             if len(self.focus_failures) >= 2:
@@ -78,6 +88,7 @@ class WindowProgress:
             return
         if any(a[0] in ("type", "el_type", "el_focus") for a in actions):
             self.focus_failures.clear()
+            self.failed_focus_target = None
         # Do not suppress legitimate repeated data entry, scrolling or waits.
         if any(a[0] not in ("click", "double", "el_press", "press") for a in actions):
             self.history.clear()
