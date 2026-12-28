@@ -821,3 +821,53 @@ def test_numbered_tap_rows_and_hidden_ids():
     assert parser.feed("press #1\n")[0].args["el"] == 1
     for line in (f"press #{MAX_ELEMENTS+1}", f'tap "{MAX_ELEMENTS+1}"'):
         assert isinstance(parser.feed(line + "\n")[0], Rejected)
+
+
+def test_window_plan_is_metadata_only():
+    plan = 'plan {"intent":"open","expect":"choices","judge":"initial","evidence":"closed"}'
+    parser = LineParser(window_chain=True)
+    assert parser.feed(plan[:10]) == []
+    cmd, = parser.feed(plan[10:] + "\nclick 10 20\n")
+    assert cmd.index == 0 and parser.window_plan["expect"] == "choices"
+    assert isinstance(parser.feed(plan + "\n")[0], Rejected)
+    for bad in (plan + " click 1 2", plan.replace("closed", "x"*161), plan.replace("initial", "ok")):
+        assert isinstance(LineParser(window_chain=True).feed(bad + "\n")[0], Rejected)
+    legacy = LineParser()
+    legacy.feed(plan + "\n")
+    assert not legacy.window_plan
+
+
+def test_batch_judgment_uses_existing_turn_and_rejects_unverified_done(monkeypatch, tmp_path):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.example")
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        def plan(status):
+            return "plan " + json.dumps(dict(intent="select", expect="marked control",
+                                             judge=status, evidence="current selection")) + "\n"
+        model = FakeProvider(script=[plan("initial") + "click 10 20\nclick 60 30",
+                                     plan("uncertain") + 'done "premature"',
+                                     plan("success") + 'done "verified"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 3
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item["line"])
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Select both controls")
+        assert sent == ["click 10 20", "click 60 30", 'done "verified"'], (result, sent)
+        assert len(model.calls) == 3
+        assert "marked control" in model.calls[1]["messages"][-1].content
+    asyncio.run(run())

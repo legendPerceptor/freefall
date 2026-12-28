@@ -784,6 +784,7 @@ class LineParser:
     window_reads: bool = False
     window_chain: bool = False
 
+    window_plan: dict[str, str] = field(default_factory=dict, init=False)
     window_rows: dict[int, str] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
@@ -836,6 +837,21 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
+        # Planner metadata is never executable and consumes no command slot.
+        if self.window_chain and stripped.split(maxsplit=1)[:1] == ["plan"]:
+            try:
+                plan = json.loads(stripped[4:])
+                if (self.count or self.window_plan or not isinstance(plan, dict)
+                        or set(plan) != {"intent", "expect", "judge", "evidence"}
+                        or not all(isinstance(v, str) and v.isprintable() and v.strip() and len(v) <= 160
+                                   for v in plan.values())
+                        or plan["judge"] not in ("initial", "success", "failed", "uncertain")):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                self.count += 1
+                return [Rejected("plan", "Use one short JSON plan before commands.", self.count - 1)]
+            self.window_plan = plan
+            return []
         # A negotiated list read is a read-only inspection. Reuse the normal
         # rectangle parser, grid conversion and safety pipeline. The client
         # receives structured options separately from the normalized line.
