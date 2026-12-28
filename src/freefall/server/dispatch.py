@@ -18,6 +18,7 @@ from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult, take_copied_text
 from ..brain import loop as loop_mod
+from ..brain.window_progress import WindowProgress, action_key
 from ..brain.loop import (
     NO_ACKNOWLEDGEMENT,
     QUESTION_TASK,
@@ -380,6 +381,7 @@ class WireSink(Executor):
         # Set only around a planner dispatch. A receipt links two successful
         # wire commands, never a retry, a skipped line or a different turn.
         self.window_step = None
+        self.window_detail = None
         self.window_acked = None
         self.window_receipt = None
         # Drive: True when a key line would go to an app other than the one
@@ -559,6 +561,9 @@ class WireSink(Executor):
             observed = reply.get("observed") if isinstance(reply, dict) else None
             if isinstance(observed, dict) and isinstance(observed.get("detail"), str):
                 refused.refusal_detail = observed["detail"][:200]
+            detail = observed.get("error_detail") if isinstance(observed, dict) else None
+            if self.window_step and isinstance(detail, str) and detail in WINDOW_DETAILS:
+                self.window_detail = detail
             return refused
         if "turn_id" in item:
             self.window_acked = s.clock.now()
@@ -998,7 +1003,21 @@ def not_installed(name: str, guess: str | None = None) -> str:
     return f"No app named “{shown}” is on this Mac. Freefall does not search the web or download apps for it."
 
 
+WINDOW_DETAILS = {
+    "missing_plan_frame": "No matching decision image. Read the current frame.",
+    "window_not_focused": "The window is not focused. Verify the active window.",
+    "frame_before_action": "That frame predates the last action. Check its result first.",
+    "broken_plan_link": "The previous action was not confirmed for this plan. Do not replay the batch.",
+    "separate_turn_required": "This combination requires a separate turn and a new observation.",
+    "requires_separate_turn": "Check user authorization and the current target before this separate action.",
+    "window_controls_changed": "Controls changed. Locate the new target on the current frame.",
+    "window_or_click_context_changed": "The click area changed. Do not reuse that point.",
+    "element_identity_or_bounds_changed": "The original control moved or disappeared. Check its new label and position.",
+}
 WINDOW_HINTS = {
+    "field_not_empty": "Field already populated. Check if the goal is met and keep existing text unless replacement was requested.",
+    "copy_unverified": "Copy could not be confirmed. Do not paste. Check selection and the source window.",
+
     "completion_unverified": "Completion not verified. Inspect the latest window. A previous draft or message "
     "is not evidence of a new action. Check the editable draft for an attachment. Never resend to verify.",
     "unsupported_window_command": "Unsupported window command. Choose a supported control or menu instead.",
@@ -1789,6 +1808,7 @@ class SessionBrain(Brain):
             sync_held(self.executor.held, s.state.get("held", []))
         preview = await self._start_cmd(cmd, frame)
         if self.cfg.window_chain:
+            self.executor.window_detail = None
             self.executor.window_step = (timing.turn, timing.index, s.cmd_id)
         try:
             # The risk check already read the planner's line; from here on
@@ -1824,6 +1844,14 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
+        if self.cfg.window_chain and hasattr(self, "_window_actions"):
+            detail = self.executor.window_detail
+            if error and detail:
+                self.feedback.append(WINDOW_DETAILS[detail])
+                self._log("window_refusal_detail", code=detail)
+            if cmd.verb in MUTATING:
+                self._window_actions.append(action_key(cmd))
+                self._window_focus_failed |= error in ("editable_focus_missing", "ax_focus_failed")
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused), or an inspect the client failed:
@@ -2334,11 +2362,31 @@ class SessionBrain(Brain):
             # or blocker (_show_needed). The planner is told nothing about it.
             self._log("say_quiet", before_turn=turn, held=len(sink.held_says))
             sink.held_says = []
+        if self.cfg.window_chain:
+            self._window_actions = []
+            self._window_focus_failed = False
+            self._window_scope = sink.s.target_app or sink.s.bound_window
+            self._window_observation = None
+            said_start = len(self.said)
         result = await super()._turn(turn)
+        if self.cfg.window_chain:
+            if self._done_summary and self.said[said_start:]:
+                # Only final-turn answers, never earlier progress narration.
+                answer = "\n".join(t for t in self.said[said_start:] if t and t not in self._done_summary)
+                if answer:
+                    self._done_summary += "\n" + answer
+            if self._window_observation and not self._done_summary and not self.killswitch.stopped:
+                status = self._window_progress.record(*self._window_observation, self._window_actions,
+                                                      self._window_focus_failed)
+                if status:
+                    action, message = status
+                    self._log("window_progress", turn=turn, action=action, reason=message)
+                    self.feedback.append(message)
         await self.report_updates()
         return result
 
     async def run(self, task, **kw):
+        self._window_progress = WindowProgress()
         sink = self.executor
         # Not held: Guide (it answers in writing), a question's answer, and
         # the Demo model, whose say line is the first run's own disclosure

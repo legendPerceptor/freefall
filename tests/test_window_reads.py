@@ -458,7 +458,7 @@ def test_window_chain_uses_one_turn_and_stops_at_a_refusal(monkeypatch, tmp_path
             sent.append(item)
             if len(sent) == 2 and refuse:
                 asyncio.get_running_loop().call_later(0.04, asyncio.create_task, push(3))
-                return dict(ok=False, error="stale_target")
+                return dict(ok=False, error="stale_target", observed=dict(error_detail="frame_before_action"))
             await push(len(sent) + 1)
             return dict(ok=True)
 
@@ -471,6 +471,8 @@ def test_window_chain_uses_one_turn_and_stops_at_a_refusal(monkeypatch, tmp_path
             assert item.get("after_cmd") == (sent[i-1]["cmd_id"] if i else None)
         assert sent[-1]["frame_seq"] > 1 and "after_cmd" not in sent[-1]
         assert len(model.calls) == 2
+        if refuse:
+            assert "predates the last action" in model.calls[1]["messages"][-1].content
 
     asyncio.run(run())
 
@@ -674,6 +676,138 @@ def test_button_titles_require_unique_current_button():
 
     assert parser.feed('tap "1" @32,8\n')[0].raw == "press #3"
     assert isinstance(parser.feed('tap "1" @22,8\n')[0], Rejected)
+
+
+def test_window_cycle_recognizes_alternating_pages_but_not_new_content():
+    from io import BytesIO
+    from PIL import Image
+    from freefall.brain.window_progress import WindowProgress
+    from freefall.types import Frame
+
+    def frame(color):
+        data = BytesIO()
+        Image.new("L", (64, 48), color).save(data, "JPEG")
+        return Frame(data.getvalue(), 64, 48, 0)
+
+    progress = WindowProgress()
+    click = [("click", (2, 2))]
+    escape = [("press", "escape")]
+    assert not progress.record("a", frame(0), None, click, False)
+    assert not progress.record("a", frame(200), None, escape, False)
+    assert not progress.record("a", frame(0), None, click, False)
+    assert progress.record("a", frame(200), None, escape, False)[0] == "warn"
+    progress.record("a", frame(0), None, click, False)
+    progress.record("a", frame(200), None, escape, False)
+    assert progress.record("a", frame(0), None, click, False)[0] == "avoid"
+    assert progress.blocked("a", frame(0), None, click)
+    assert not progress.blocked("a", frame(0), None, escape)
+    assert not progress.blocked("a", frame(0), None, [("click", (10, 7))])
+    assert not progress.blocked("a", frame(100), None, click)
+    assert not progress.blocked("b", frame(0), None, click)
+    assert not progress.record("b", frame(0), None, click, False)
+    for n in range(1, 8):
+        assert not progress.record("b", frame(n * 20), None, click, False)
+    for n in range(8):
+        assert not progress.record("b", frame(200), None, [("scroll",)], False)
+    assert not progress.record("b", frame(0), None, [("type",)], True)
+    assert progress.record("b", frame(0), None, [("type",)], True)[0] == "warn"
+    assert progress.record("b", frame(0), None, [("type",)], True)[0] == "warn"
+    assert progress.blocked("b", frame(0), None, [("type",)])
+    assert not progress.blocked("b", frame(0), None, escape)
+
+
+def test_tap_candidate_is_feedback_only():
+    from freefall.elements import ElementTable
+    table = ElementTable("t", 1, 200, 200, {
+        3: dict(role="AXButton", title="Settings Language", x=30, y=20, w=40, h=10)
+    })
+    rejected, = LineParser(elements=table, window_chain=True).feed('tap "Language"\n')
+    assert isinstance(rejected, Rejected)
+    assert 'tap "Settings Language"' in rejected.reason
+
+
+def test_chain_drops_unsafe_suffix_and_keeps_final_answer(monkeypatch, tmp_path):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.example")
+        async def publish():
+            await s.receive(json.dumps(dict(type="client.state", data=dict(frontmost_app="org.example"))))
+
+        await publish()
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        model = FakeProvider(script=['click 60 25\npress ctrl+a\npress backspace\nclick 40 22',
+                                     'say "Alpha 34%, Beta 24%"\ndone "Read the results"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 2
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item["line"])
+            asyncio.get_running_loop().call_later(0.02, lambda: asyncio.create_task(publish()))
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Select text and report the scores")
+        assert sent[:2] == ["click 60 25", "press ctrl+a"]
+        assert "press backspace" not in sent and "click 40 22" not in sent
+        assert result.status == "done" and "Alpha 34%, Beta 24%" in result.summary
+        assert len(model.calls) == 2
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("last, expected", [
+    ('done "Confirmed on screen"', "done"),
+    ('say "The target is unavailable"\ndone "未能完成：目标不可用"', "unverified"),
+    ('click 80 30', "done"),
+    ('press escape', "done"),
+    ('click 50 20', "done"),
+])
+def test_window_loop_only_withholds_repeated_action(monkeypatch, tmp_path, last, expected):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    from io import BytesIO
+    from PIL import Image
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+    image = BytesIO()
+    Image.new("L", (128, 96), 128).save(image, "JPEG")
+    sent = []
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.example")
+        s.ring.push(Frame(image.getvalue(), 128, 96, s.clock.now()))
+        model = FakeProvider(script=["click 50 20"] * 4 + [last, 'done "Verified"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 6
+        brain._settle = AsyncMock(return_value=False)
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item["line"])
+            s.ring.push(Frame(image.getvalue(), 128, 96, s.clock.now()))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Review the panel")
+        assert result.status == expected, (result, sent)
+        assert sent.count("click 50 20") == 4
+        if last in ("click 80 30", "press escape"):
+            assert last in sent
+        assert len(model.calls) == (6 if last.startswith(("click", "press")) else 5)
+
+    asyncio.run(run())
 
 
 def test_numbered_tap_rows_and_hidden_ids():
