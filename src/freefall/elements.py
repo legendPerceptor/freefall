@@ -151,7 +151,7 @@ class ElementTable:
     def fits(self, width: int, height: int) -> bool:
         return (self.width, self.height) == (width, height)
 
-    def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS, focused: int | None = None) -> list[str]:
+    def lines(self, space: str = "pixels", limit: int = MAX_ELEMENTS, focused: int | None = None, *, button_titles: bool = False) -> list[str]:
         """Compact prompt lines: `#2 button "Search" @734,144`.
 
         The point is the element's centre in the coordinate space the model
@@ -160,6 +160,7 @@ class ElementTable:
         a fresh focus report), marked "(keyboard focus)"; never a password
         field.
         """
+        titles = [e.get("title") for e in self.elements.values() if e.get("role") == "AXButton"] if button_titles else []
         out = []
         for n, el in list(self.elements.items())[:limit]:
             cx, cy = el["x"] + el["w"] // 2, el["y"] + el["h"] // 2
@@ -167,7 +168,11 @@ class ElementTable:
                 cx, cy = round(cx * 1000 / max(1, self.width)), round(cy * 1000 / max(1, self.height))
             name = element_name(el)
             line = f"#{n} {element_role(el)}"
-            if name:
+            if (button_titles and el.get("role") == "AXButton" and name and name == el.get("title")
+                    and len(name) <= PROMPT_VALUE_CHARS and titles.count(name) == 1
+                    and el.get("enabled") is not False and not el.get("covered")):
+                line += " tap " + quote(name)
+            elif name:
                 line += " " + quote(name[:PROMPT_VALUE_CHARS])
             value = el.get("value")
             if value and value != name:

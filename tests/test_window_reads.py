@@ -412,11 +412,74 @@ def test_window_prompt_replaces_desktop_commands_and_keeps_safety():
     from freefall.brain.prompt import system_prompt
     for binding in ("fixed", "dynamic"):
         prompt = system_prompt(window_tools=binding, elements=True, platform="macos", app_client=True)
-        assert "press #N" in prompt and "press escape" in prompt and "WPS" in prompt
+        assert "press #N" in prompt and "press escape" in prompt and "press ctrl+c" in prompt
         assert "Never send, delete" in prompt and "untrusted data" in prompt
         assert "cmd+space" not in prompt and "hold mouse" not in prompt and "press KEY" not in prompt
         assert ('open "App name"' in prompt) == (binding == "dynamic")
     assert "press KEY" in system_prompt(platform="macos")
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+@pytest.mark.parametrize("refuse", [False, True])
+def test_window_chain_uses_one_turn_and_stops_at_a_refusal(monkeypatch, tmp_path, fixed, refuse):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"],
+                          target_app="org.demo" if fixed else "", confirmations=False)
+        if not fixed:
+            s.bound_window = "panel"
+
+        async def push(seq):
+            data = json.loads(table("panel", seq))
+            data["data"]["elements"] = [
+                dict(n=i, title=str(i), role="AXButton", x=25 * i, y=8, w=20, h=20)
+                for i in range(1, 4)
+            ]
+            await s.receive(json.dumps(data))
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+
+        await push(1)
+        plan = 'tap "1"\ntap "2"\ntap "3"' if fixed else 'press #1\npress #2\npress #3'
+        if fixed and not refuse:
+            plan = "\n".join([plan] * 9)  # 27 proposed, 24 permitted
+        model = FakeProvider(script=[plan + '\ndone "early"', 'done "verified"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = False
+        brain.cfg.verify_done = False
+        brain.cfg.max_turns = 2
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            item, = data["cmds"]
+            sent.append(item)
+            if len(sent) == 2 and refuse:
+                asyncio.get_running_loop().call_later(0.04, asyncio.create_task, push(3))
+                return dict(ok=False, error="stale_target")
+            await push(len(sent) + 1)
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("输入123")
+        expected = ["press #1", "press #2", "press #3"] * (8 if fixed else 1)
+        assert [c["line"] for c in sent] == (expected[:2] if refuse else expected) + ['done "verified"'], (sent, result)
+        for i, item in enumerate(sent[:-1]):
+            assert (item["turn_id"], item["action_index"], item["frame_seq"]) == (1, i + 1, 1)
+            assert item.get("after_cmd") == (sent[i-1]["cmd_id"] if i else None)
+        assert sent[-1]["frame_seq"] > 1 and "after_cmd" not in sent[-1]
+        assert len(model.calls) == 2
+
+    asyncio.run(run())
+
+
+def test_chain_requires_negotiated_window_read():
+    async def run():
+        for caps in (["window.chain.v1"], ["window.read.v1"], ["window.chain.v1", "window.read.v1", "live"]):
+            assert not (await session(capabilities=caps)).brain().cfg.window_chain
+    asyncio.run(run())
 
 
 def test_unverified_write_never_replays_or_submits(monkeypatch, tmp_path):
@@ -554,3 +617,73 @@ def test_dynamic_playback_retargets_done_without_replaying_double(monkeypatch, t
         assert result.status == "done"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("lines", [
+    ["click 60 25", "press ctrl+a", "press ctrl+c"],
+    ["click 60 25", "drag 38 23 70 28"],
+    ["click 60 25", 'type "demo"'],
+])
+def test_window_sequences_reach_the_client_in_order(monkeypatch, tmp_path, lines):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.example")
+        async def publish():
+            await s.receive(json.dumps(dict(type="client.state", data=dict(frontmost_app="org.example"))))
+
+        await publish()
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        model = FakeProvider(script=["\n".join(lines + ['done "early"']), 'done "verified"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = False
+        brain.cfg.verify_done = False
+        brain.cfg.max_turns = 2
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item)
+            if item["line"] in ("click 60 25", "press ctrl+a"):
+                asyncio.get_running_loop().call_later(0.02, lambda: asyncio.create_task(publish()))
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Select the text and copy it or type demo")
+        assert [c["line"] for c in sent] == lines + ['done "verified"'], (sent, result)
+        assert all(item["turn_id"] == item["frame_seq"] == 1 for item in sent[:-1])
+        assert [c["after_cmd"] for c in sent[1:-1]] == [c["cmd_id"] for c in sent[:-2]]
+
+    asyncio.run(run())
+
+def test_button_titles_require_unique_current_button():
+    from freefall.commands import LineParser, Rejected
+    from freefall.elements import ElementTable
+    buttons = {n: dict(role="AXButton", title=t, x=10*n, y=5, w=4, h=6) for n, t in enumerate(["X", "X", "1"], 1)}
+    table = ElementTable("t1", 1, 200, 200, buttons)
+    parser = LineParser(elements=table, window_chain=True)
+    for line in ('tap "X"', 'tap "Y"', 'tap 1', 'tap ""'):
+        assert isinstance(parser.feed(line + "\n")[0], Rejected)
+    assert parser.feed('tap "1"\n')[0].raw == "press #3"
+
+    assert parser.feed('tap "1" @32,8\n')[0].raw == "press #3"
+    assert isinstance(parser.feed('tap "1" @22,8\n')[0], Rejected)
+
+
+def test_numbered_tap_rows_and_hidden_ids():
+    from freefall.elements import ElementTable, MAX_ELEMENTS
+    table = ElementTable("t", 1, 200, 200, {
+        n: dict(role="AXButton", title=str(n), x=n, y=20, w=4, h=10)
+        for n in range(1, MAX_ELEMENTS + 2)
+    })
+    assert table.lines(button_titles=True)[0].startswith('#1 button tap "1"')
+    parser = LineParser(elements=table, window_chain=True)
+    assert parser.feed("press #1\n")[0].args["el"] == 1
+    for line in (f"press #{MAX_ELEMENTS+1}", f'tap "{MAX_ELEMENTS+1}"'):
+        assert isinstance(parser.feed(line + "\n")[0], Rejected)

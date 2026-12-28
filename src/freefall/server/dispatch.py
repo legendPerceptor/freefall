@@ -377,6 +377,11 @@ class WireSink(Executor):
         # (task_id, request_id) while a Drive ask's yes holds for the running
         # task (SessionBrain.ask_drive): its lines go out as Drive lines.
         self.drive_task = None
+        # Set only around a planner dispatch. A receipt links two successful
+        # wire commands, never a retry, a skipped line or a different turn.
+        self.window_step = None
+        self.window_acked = None
+        self.window_receipt = None
         # Drive: True when a key line would go to an app other than the one
         # its task types into (SessionBrain.keys_elsewhere); an open's result.
         self.keys_elsewhere = None
@@ -477,6 +482,13 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=mode,
         )
+        if self.window_step and mode == "drive" and (s.target_app or s.bound_window):
+            turn, index, expected_id = self.window_step
+            previous, self.window_receipt = self.window_receipt, None
+            if s.cmd_id == expected_id and cmd.verb in MUTATING and cmd.verb != "open":
+                item.update(turn_id=turn, action_index=index)
+                if previous and previous[:3] == (turn, index - 1, frame.seq):
+                    item["after_cmd"] = previous[3]
         if self.drive_task is not None:
             item["task_id"] = self.drive_task[0]  # the app runs a Drive line only for the task it allowed
         if cmd.verb == "inspect" and "collection" in cmd.args:
@@ -548,6 +560,9 @@ class WireSink(Executor):
             if isinstance(observed, dict) and isinstance(observed.get("detail"), str):
                 refused.refusal_detail = observed["detail"][:200]
             return refused
+        if "turn_id" in item:
+            self.window_acked = s.clock.now()
+            self.window_receipt = (item["turn_id"], item["action_index"], frame.seq, item["cmd_id"])
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
@@ -1264,6 +1279,13 @@ class SessionBrain(Brain):
         as the "No visible screen change" feedback; AX lines never count."""
         cmd, via = self._last_mutating_cmd, self._last_mutating_via
         no_change = await super()._settle()
+        # Settle may have accepted an intermediate frame captured during the
+        # batch. Wait once at the turn boundary, never between its actions.
+        ack = getattr(self.executor, "window_acked", None)
+        if ack is not None and not self.killswitch.stopped:
+            self.executor.window_acked = None
+            if not await self.ring.wait_for(lambda f: f.t >= ack + 0.2, 5):
+                self.killswitch.trigger("no fresh frame")
         if no_change and cmd is not None and via == "pid-events" and self.cfg.background:
             self._no_effect_posts += 1
             if (
@@ -1766,11 +1788,15 @@ class SessionBrain(Brain):
         if not s.local:
             sync_held(self.executor.held, s.state.get("held", []))
         preview = await self._start_cmd(cmd, frame)
+        if self.cfg.window_chain:
+            self.executor.window_step = (timing.turn, timing.index, s.cmd_id)
         try:
             # The risk check already read the planner's line; from here on
             # the line is what the client runs (a bare domain as its link).
             await super()._dispatch(as_sent(cmd, self.link_front()), timing, frame, assessment, plan)
         finally:
+            if self.cfg.window_chain:
+                self.executor.window_step = None
             if preview and s.sent_cmd_id != s.cmd_id:
                 # It showed where it would act but never went out (blocked,
                 # declined, stale target, repeat guard, stopped): the client
@@ -2300,6 +2326,8 @@ class SessionBrain(Brain):
             name = self.executor.s.state.get("frontmost_app")
             self._key_app = self.fresh_front() or (name if isinstance(name, str) else None)
         sink = self.executor
+        if isinstance(sink, WireSink):
+            sink.window_receipt = None
         if isinstance(sink, WireSink) and sink.quiet and sink.held_says:
             # Another turn starts, so the last one's say lines were narration:
             # never shown. Only the last turn's lines can be the run's question

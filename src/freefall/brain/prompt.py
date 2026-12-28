@@ -309,17 +309,17 @@ def harmony_prompt(binding: str, elements: bool, language: str) -> str:
 click X Y
 double X Y
 scroll X Y DX DY
-drag X1 Y1 X2 Y2   (vertical list scrolling, or selection inside WPS)
+drag X1 Y1 X2 Y2   (vertical list scrolling, or selection in a document)
 inspect X Y W H    (exactly four integers)
 wait MS
 press escape
-press enter | press backspace | press ctrl+a   (focused editor or WPS select-all)
-press ctrl+c | press ctrl+v   (WPS only, paste once after copying in the same window)
+press enter | press backspace | press ctrl+a   (focused editor or document selection)
+press ctrl+c | press ctrl+v   (paste once after copying in the same window)
 type "text"   (focused editable field only)"""
     if binding == "dynamic":
         commands += """
-open "App name"   (switch apps, one command alone; use WPS Office for slides, spreadsheets and documents)
-open "filename.mp4"   (only a desktop video explicitly named in the task; use Files for other files)"""
+open "App name"   (switch apps, one command alone)
+open "filename.mp4"   (only a desktop video explicitly named in the task; otherwise use a file manager)"""
     prompt = _TEMPLATE.format(
         commands=commands + "\n",
         os_name="HarmonyOS PC", modifier="ctrl", draw="", draw_in_app="",

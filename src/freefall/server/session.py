@@ -549,6 +549,7 @@ class Session:
         # The same for a refused risk question (decider_refused).
         self.decider_refused_said: str | None = None
         self.window_tools = False
+        self.window_chain = False
         self.opening_window = None
         self.bound_window = None
         # What the client's frames show: "screen" (the whole display, the
@@ -774,6 +775,7 @@ class Session:
             "window.read.v1" in self.capabilities and self.mode == "drive" and not self.local
             and "live" not in self.capabilities and (bool(self.target_app) or self.capture_mode == "screen")
         )
+        self.window_chain = self.window_tools and "window.chain.v1" in self.capabilities
         asked = data.get("confirmations")
         if asked is True:
             self.confirmations = True  # anyone may ask for confirmations
@@ -813,6 +815,7 @@ class Session:
             # brain reports this (public #2045).
             screen_local=egress.screen_stays_local(self.cfg),
             **({"window_read": True} if self.window_tools else {}),
+            **({"window_chain": True} if self.window_chain else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"drive_ask": True} if "drive.ask" in self.capabilities else {}),
             **({"target_switch": True} if "target.switch" in self.capabilities else {}),
@@ -1534,6 +1537,7 @@ class Session:
                 guide=guide,
                 platform=self.platform,
                 app_client=not self.local,
+                window_chain=self.window_chain and self.mode == "drive",
                 window_tools=("fixed" if self.target_app else "dynamic") if self.window_tools and self.mode == "drive" else "",
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),

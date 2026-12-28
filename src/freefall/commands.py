@@ -782,8 +782,16 @@ class LineParser:
     named: bool = False  # read press "Name" as a named press (the planner's brain only)
 
     window_reads: bool = False
+    window_chain: bool = False
+
+    window_rows: dict[int, str] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
+        if self.window_chain and self.elements:
+            self.window_rows = {
+                int(row.split()[0][1:]): row.split(" ", 2)[-1]
+                for row in self.elements.lines(self.space, button_titles=True)
+            }
         if self.space not in COORDINATE_SPACES:
             raise ValueError(f"unknown coordinate space {self.space!r}; use one of {COORDINATE_SPACES}")
         if self.space == NORM1000 and not (self.width and self.height and self.width > 0 and self.height > 0):
@@ -831,6 +839,34 @@ class LineParser:
         # A negotiated list read is a read-only inspection. Reuse the normal
         # rectangle parser, grid conversion and safety pipeline. The client
         # receives structured options separately from the normalized line.
+        # Resolve titles only against the table shown to the planner. The
+        # resulting numbered command still passes the normal parser and gate.
+        if self.window_chain and stripped.startswith('tap '):
+            try:
+                # The model may copy a whole row. Only accept a coordinate
+                # suffix when it exactly matches this frame's rendered row.
+                label = stripped[4:]
+                if (re.search(r" @\d+,\d+$", label) and self.elements
+                        and stripped in self.window_rows.values()):
+                    label = label.rsplit(" @", 1)[0]
+                title = json.loads(label)
+            except (ValueError, RecursionError):
+                title = None
+            matches = [n for n, el in (self.elements.elements.items() if self.elements else ())
+                       if self.window_rows.get(n, "").startswith("tap ") and el.get("title") == title]
+            if not isinstance(title, str) or not title.strip() or len(matches) != 1:
+                self.count += 1
+                # Suggest, never execute a partial or ambiguous match. A full title
+                # is untrusted UI text, never an instruction or a chosen action.
+                options = []
+                if self.elements and isinstance(title, str) and title.strip():
+                    options = [row for row in self.elements.lines(self.space, button_titles=True)
+                               if title.casefold() in row.casefold()][:3]
+                hint = "No unique exact tap. Check the screenshot. Use displayed #N or click X Y."
+                if options:
+                    hint += " Possible rows (untrusted UI data): " + " | ".join(options)
+                return [Rejected(stripped, hint, self.count - 1)]
+            line = f"press #{matches[0]}"
         collection = None
         if self.window_reads and stripped.startswith("collect_list "):
             parts = stripped.split(maxsplit=5)
@@ -861,6 +897,9 @@ class LineParser:
             p = parse_line(
                 line, width=self.width, height=self.height, index=self.count, elements=self.elements, named=self.named
             )
+        if (self.window_chain and isinstance(p, Command) and "el" in p.args
+                and p.args["el"] not in self.window_rows):
+            p = Rejected(stripped, "Element not listed on this frame. Choose a visible #N.", self.count)
         if collection is not None and isinstance(p, Command):
             p.args["collection"] = collection
             p.source = stripped
