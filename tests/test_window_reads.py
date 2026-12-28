@@ -837,7 +837,8 @@ def test_window_plan_is_metadata_only():
     assert not legacy.window_plan
 
 
-def test_batch_judgment_uses_existing_turn_and_rejects_unverified_done(monkeypatch, tmp_path):
+@pytest.mark.parametrize("current", [True, False])
+def test_batch_judgment_uses_existing_turn_and_rejects_unverified_done(monkeypatch, tmp_path, current):
     from freefall.providers.fake import FakeProvider
     from freefall.types import Frame
     monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
@@ -845,11 +846,12 @@ def test_batch_judgment_uses_existing_turn_and_rejects_unverified_done(monkeypat
     async def run():
         s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.example")
         s.ring.push(Frame(b"", 128, 96, s.clock.now()))
-        def plan(status):
+        def plan(status, label="Original label"):
+            extra = {"target": label} if current else {}
             return "plan " + json.dumps(dict(intent="select", expect="marked control",
-                                             judge=status, evidence="current selection")) + "\n"
+                                             judge=status, evidence="current selection", **extra)) + "\n"
         model = FakeProvider(script=[plan("initial") + "click 10 20\nclick 60 30",
-                                     plan("uncertain") + 'done "premature"',
+                                     plan("success" if current else "uncertain", "Wrong label") + 'done "premature"',
                                      plan("success") + 'done "verified"'])
         brain = s.brain(model=model)
         brain.cfg.replan_check = brain.cfg.verify_done = False
@@ -866,8 +868,10 @@ def test_batch_judgment_uses_existing_turn_and_rejects_unverified_done(monkeypat
             return dict(ok=True)
 
         s.request = reply
-        result = await brain.run("Select both controls")
+        result = await brain.run("Select both controls on this page" if current else "Select both controls")
         assert sent == ["click 10 20", "click 60 30", 'done "verified"'], (result, sent)
         assert len(model.calls) == 3
+        if current:
+            assert "Original label" in model.calls[2]["messages"][-1].content
         assert "marked control" in model.calls[1]["messages"][-1].content
     asyncio.run(run())

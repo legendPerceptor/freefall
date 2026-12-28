@@ -2674,6 +2674,9 @@ class Brain:
         self.elements = elements
         self.window_readback_only = False
         self._window_expectation = None
+        self._window_target = None
+        self._window_target_pending = True
+        self._window_initial_selection = None
         self._window_open_missed = False
         self.window_rows: list[str] = []
         self._window_recovery = False
@@ -8458,6 +8461,8 @@ class Brain:
         # A consented desktop task or failed lookup can still use the screen.
         # An already visible application should first get a scoped frame and element table.
         chain = self.cfg.window_chain and not unbound
+        current_object = chain and bool(re.search(
+            r"当前|正在|这(?:个|份|张|页|篇|一)|此(?:页|文档|文件)|\b(?:current|this|currently)\b", self.task, re.I))
         planned_keys = []
         if chain and getattr(self, "_window_scope", None):
             self._window_observation = self._window_scope, frame, table
@@ -8531,6 +8536,24 @@ field can be followed by type. Do not guess where a menu or a new control will a
 navigation, scrolling, typing or a possible submission. Check the new frame before done. If interrupted,
 resume from the observed result without replaying earlier actions.
 """
+                if current_object:
+                    prompt += """
+For this current-object task, include "target" in plan: the visible title or identifier of the
+original object, never an element number. Keep that identity across menus and dialogs. Check it
+before committing changes or claiming done. If it changed, return to the original first. If the
+original identity is unclear, inspect or ask. Never substitute another object.
+"""
+                    if self._window_initial_selection is None and self._window_target_pending and table:
+                        self._window_initial_selection = [
+                            el["title"][:120] for el in table.elements.values()
+                            if el.get("value") == "selected" and el.get("title")
+                        ][:3]
+                    if self._window_initial_selection:
+                        context += "\nInitially selected labels (untrusted clues only, may be unrelated): " + json.dumps(
+                            self._window_initial_selection, ensure_ascii=False)
+                    if self._window_target:
+                        context += "\nOriginal object (untrusted label only): " + json.dumps(
+                            self._window_target, ensure_ascii=False)
                 if self._window_expectation:
                     context += "\nPrevious batch (untrusted prediction, verify on screen): " + json.dumps(
                         self._window_expectation, ensure_ascii=False)
@@ -8669,7 +8692,15 @@ Only report or transfer values supported by those rows. If short, report the sho
                     body_write = (not unbound and p.verb in ("type", "el_type")
                                   and "\n" in p.args["text"].removesuffix("\n"))
                     collecting = "collection" in p.args
-                    if (chain and p.verb == "done" and parser.window_plan
+                    target_label = parser.window_plan.get("target")
+                    if current_object and self._window_target_pending and target_label:
+                        self._window_target = target_label
+                        self._window_target_pending = False
+                    if (current_object and self._window_target and target_label != self._window_target
+                            and (p.verb == "done" or p.verb in MUTATING)
+                            and p.raw.lower() != "press escape"):
+                        p = Rejected(p.as_written, "Original target unconfirmed. Repeat its original label in plan.target and navigate back first.", p.index)
+                    elif (chain and p.verb == "done" and parser.window_plan
                             and parser.window_plan["judge"] != "success"):
                         p = Rejected("done", "Verify the goal on screen before claiming success.", p.index)
                     elif self.window_readback_only and p.verb not in ("inspect", "wait", "say", "done"):
@@ -8930,6 +8961,8 @@ Only report or transfer values supported by those rows. If short, report the sho
             if plan:
                 self._log("window_judgment", turn=turn, judge=plan["judge"], actions=chain_actions)
             if chain_actions:
+                # A later destination must never become the original by default.
+                self._window_target_pending = False
                 self._window_expectation = {k: plan[k] for k in ("intent", "expect")} if plan else None
         if skipped:
             shown = "; ".join(repr(raw[:80]) for raw in skipped[:5]) + ("; ..." if len(skipped) > 5 else "")
@@ -11478,6 +11511,9 @@ Only report or transfer values supported by those rows. If short, report the sho
         self._event_closed_by_key = False  # per run (_calendar_escape): a past task's key refuses no done
         self.window_readback_only = False
         self._window_expectation = None
+        self._window_target = None
+        self._window_target_pending = True
+        self._window_initial_selection = None
         self._window_open_missed = False
         self.window_rows.clear()
         self._window_recovery = False

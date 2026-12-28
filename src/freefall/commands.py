@@ -842,7 +842,7 @@ class LineParser:
             try:
                 plan = json.loads(stripped[4:])
                 if (self.count or self.window_plan or not isinstance(plan, dict)
-                        or set(plan) != {"intent", "expect", "judge", "evidence"}
+                        or set(plan) - {"target"} != {"intent", "expect", "judge", "evidence"}
                         or not all(isinstance(v, str) and v.isprintable() and v.strip() and len(v) <= 160
                                    for v in plan.values())
                         or plan["judge"] not in ("initial", "success", "failed", "uncertain")):
