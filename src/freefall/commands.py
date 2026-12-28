@@ -783,6 +783,7 @@ class LineParser:
 
     window_reads: bool = False
     window_chain: bool = False
+    window_planning: bool = False
 
     window_plan: dict[str, str] = field(default_factory=dict, init=False)
     window_rows: dict[int, str] = field(default_factory=dict, init=False)
@@ -838,7 +839,7 @@ class LineParser:
                 return []
             line = rest
         # Planner metadata is never executable and consumes no command slot.
-        if self.window_chain and stripped.split(maxsplit=1)[:1] == ["plan"]:
+        if (self.window_planning or self.window_chain) and stripped.split(maxsplit=1)[:1] == ["plan"]:
             try:
                 plan = json.loads(stripped[4:])
                 if (self.count or self.window_plan or not isinstance(plan, dict)

@@ -2375,7 +2375,8 @@ class SessionBrain(Brain):
         if self.cfg.window_chain:
             self._window_actions = []
             self._window_focus_failed = False
-            self._window_scope = sink.s.target_app or sink.s.bound_window
+            self._window_scope = sink.s.target_app or sink.s.bound_window or (
+                "screen", self.frontmost_app() or "", self._window_open_missed)
             candidate = sink.s.state.get("window_candidate")
             self._window_candidate = candidate if isinstance(candidate, str) and candidate.isprintable() else ""
             self._window_observation = None

@@ -915,3 +915,48 @@ def test_document_miss_keeps_window_binding_required(monkeypatch, tmp_path, erro
         assert reason in model.calls[1]["messages"][-1].content
         assert not brain._window_open_missed
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_screen_observes_progress_without_window_receipts(monkeypatch, tmp_path, fallback):
+    from io import BytesIO
+    from PIL import Image
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+    image = BytesIO()
+    Image.new("L", (128, 96), 128).save(image, "JPEG")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"])
+        s.ring.push(Frame(image.getvalue(), 128, 96, s.clock.now()))
+        plan = 'plan {"intent":"expand","expect":"panel opens","judge":"uncertain","evidence":"closed","target":"original"}\n'
+        script = (['open "Unknown"'] if fallback else []) + [plan + 'click 50 20'] * 5 + [
+            plan + 'done "too early"', plan + 'click 80 30',
+            plan.replace('uncertain', 'success') + 'done "verified"']
+        model = FakeProvider(script=script)
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = len(script)
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            assert "turn_id" not in item and "after_cmd" not in item
+            sent.append(item["line"])
+            s.ring.push(Frame(image.getvalue(), 128, 96, s.clock.now()))
+            if item["line"].startswith("open"):
+                return dict(ok=False, error="open_not_found")
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Expand this panel" if fallback else "Expand this taskbar panel")
+        assert sent.count("click 50 20") == 4
+        assert sent[-6:] == ["click 50 20"] * 4 + ["click 80 30", 'done "verified"'], (sent, result)
+        last = model.calls[-1]["messages"][-1].content
+        assert "panel opens" in last and "Original object" in last
+        assert result.status == "done"
+    asyncio.run(run())
