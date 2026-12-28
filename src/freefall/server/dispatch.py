@@ -591,6 +591,13 @@ class WireSink(Executor):
                                   and all(isinstance(v, str) and 0 < len(v) <= 180 for v in row)]
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
             result.opened_kind = observed["open"]
+        # A negotiated dynamic client can acknowledge the Files -> Video
+        # handoff after it has published the player's first scoped frame.
+        if (cmd.verb == "double" and s.mode == "drive" and s.window_tools and s.bound_window
+                and not s.target_app and isinstance(observed, dict) and observed.get("open") == "app"
+                and observed.get("opened_app") == "com.huawei.hmos.videoplayer"
+                and s.ring.newest() and s.ring.newest().seq > frame.seq):
+            result.opened_app = observed["opened_app"]
         if cmd.verb == "open":
             s.opened_kind = result.opened_kind  # the instant open's front check reads it
         switches = (  # only an open can move the target, and only on the client's say-so
@@ -980,14 +987,12 @@ WINDOW_HINTS = {
     "completion_unverified": "Completion not verified. Inspect the latest window. A previous draft or message "
     "is not evidence of a new action. Check the editable draft for an attachment. Never resend to verify.",
     "unsupported_window_command": "Unsupported window command. Choose a supported control or menu instead.",
-    "open_not_found": "No such application. Check its actual installed name. Use a file picker for files.",
     "editable_focus_missing": "No matching editable focus. Inspect a fresh frame and focus the intended field.",
     "ax_focus_failed": "Focus could not be confirmed. Check the current field before any typing.",
     "input_unverified": "The write may have happened. Read back the result. Do not write or submit again.",
 }
 WINDOW_LEGACY = {
     "bad_command: unsupported window command": "unsupported_window_command",
-    "bad_command: no app has that name": "open_not_found",
     "stale_target: no matching editable focus": "editable_focus_missing",
 }
 
@@ -1815,6 +1820,13 @@ class SessionBrain(Brain):
                 # a third time.
                 self._turn_actions.pop()
             self.interrupt("command rejected")
+            # Route both legacy and current window misses through upstream's
+            # single retry and link guard, retaining the window planner hint.
+            if self.cfg.window_tools and cmd.verb == "open" and timing.extra.get("verdict") != "deny":
+                if error == "bad_command: no app has that name":
+                    error = "open_not_found"
+                if error_code(error) == "open_not_found":
+                    self._window_open_missed = True
             if timing.extra.get("focus_not_text") and self._count_refusal() < MAX_RECOVERIES:
                 # A type line refused because the focus read named a button or
                 # another control that takes no text (Brain._refuse_not_text):
@@ -1859,8 +1871,6 @@ class SessionBrain(Brain):
                     return
                 self._recoveries += 1
                 self.feedback.append(WINDOW_HINTS[code])
-                if code == "open_not_found" and cmd.verb == "open":
-                    self._window_open_missed = True
                 if code == "input_unverified":
                     self.window_readback_only = True
                 if code in ("input_unverified", "ax_focus_failed", "editable_focus_missing", "completion_unverified"):

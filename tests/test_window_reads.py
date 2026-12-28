@@ -368,7 +368,9 @@ def test_drive_window_refusals_are_scoped():
     assert window_refusal("open_not_found", "background", "fixed") is None
 
 
-def test_refused_open_replans_without_replaying_batch(monkeypatch, tmp_path):
+@pytest.mark.parametrize("miss", ["bad_command: no app has that name", "open_not_found"])
+@pytest.mark.parametrize("retry", ['open "WPS Office"', 'open "https://example.com"'])
+def test_refused_open_replans_without_replaying_batch(monkeypatch, tmp_path, miss, retry):
     from freefall.providers.fake import FakeProvider
     from freefall.types import Frame
     monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
@@ -376,7 +378,7 @@ def test_refused_open_replans_without_replaying_batch(monkeypatch, tmp_path):
     async def run():
         s = await session(capabilities=["window.read.v1"])
         s.ring.push(Frame(b"", 128, 96, s.clock.now()))
-        model = FakeProvider(script=['click 115 20\npress escape', 'open "演示"', 'open "WPS Office"', 'done "ok"'])
+        model = FakeProvider(script=['click 115 20\npress escape', 'open "演示"', retry, 'done "ok"'])
         brain = s.brain(model=model)
         brain.cfg.replan_check = False
         brain.cfg.max_turns = 4
@@ -387,7 +389,7 @@ def test_refused_open_replans_without_replaying_batch(monkeypatch, tmp_path):
             line = data["cmds"][0]["line"]
             sent.append(line)
             if len(sent) == 1:
-                return dict(ok=False, error="bad_command: no app has that name")
+                return dict(ok=False, error=miss)
             if len(sent) == 2:
                 await s.receive(table(key, 2))
                 s.ring.push(Frame(b"", 128, 96, s.clock.now()))
@@ -396,9 +398,12 @@ def test_refused_open_replans_without_replaying_batch(monkeypatch, tmp_path):
 
         s.request = reply
         result = await brain.run("编辑演示文稿")
+        if "https://" in retry:
+            assert sent == ['open "演示"'] and result.status == "stopped", (sent, result)
+            return
         assert sent == ['open "演示"', 'open "WPS Office"', 'done "ok"'], (result, sent)
         assert "No window is bound" in model.calls[1]["messages"][-1].content
-        assert "No such application" in model.calls[2]["messages"][-1].content
+        assert "open_not_found" in model.calls[2]["messages"][-1].content
 
     asyncio.run(run())
 
@@ -499,6 +504,53 @@ def test_unverified_done_replans_on_fresh_evidence(monkeypatch, tmp_path):
         result = await brain.run("Verify draft")
         assert sent == [1, 2], (sent, result)
         assert "Completion not verified" in model.calls[1]["messages"][-1].content
+        assert result.status == "done"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_dynamic_playback_retargets_done_without_replaying_double(monkeypatch, tmp_path, approve):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"], confirmations=False)
+        s.bound_window = "files"
+        await s.receive(table("files", 1))
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        model = FakeProvider(script=["double 30 40", 'done "played"'])
+        brain = s.brain(model=model)
+        brain._opened = "com.huawei.hmos.filemanager"
+        brain.cfg.replan_check = False
+        brain.cfg.max_turns = 2
+        brain._settle = AsyncMock(return_value=False)
+        brain._verify_done = AsyncMock(return_value=1.0)
+        sent = []
+        requests = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                requests.append(data["summary"])
+                return approve
+            item, = data["cmds"]
+            sent.append(item["line"])
+            if len(sent) == 1:
+                await s.receive(table("files", 2))
+                s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+                return dict(ok=True, observed=dict(open="app", opened_app="com.huawei.hmos.videoplayer"))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("播放桌面上的 clip.mp4")
+        assert len(requests) == 1, (requests, result)
+        if not approve:
+            assert not sent and result.status == "stopped"
+            assert brain._opened == "com.huawei.hmos.filemanager"
+            return
+        assert sent == ["double 30 40", 'done "played"'], (sent, result)
+        assert brain._opened == "com.huawei.hmos.videoplayer"
         assert result.status == "done"
 
     asyncio.run(run())

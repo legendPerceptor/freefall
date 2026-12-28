@@ -1332,7 +1332,7 @@ class Session:
                     # The first table must belong to an outstanding open.
                     # Even two windows of identical dimensions have distinct ids.
                     key = d.get("window_cmd")
-                    if (not self.window_tools or self.mode != "drive" or not key
+                    if (self.mode != "drive" or not key
                             or key not in (self.opening_window, self.bound_window)):
                         raise ValueError("element tables need a client with a target app")
                     if key != self.bound_window:
@@ -1468,7 +1468,11 @@ class Session:
         adds the text and controls of one app on it. Never a local session."""
         if self.local:
             return False
-        return bool(self.target_app) or (self.capture_mode == "screen" and (self.window_tools or "ax.elements" in self.capabilities))
+        # Dynamic window clients may only send tables for a negotiated open
+        # (validated against window_cmd when receiving ax.elements).
+        return bool(self.target_app) or (
+            self.capture_mode == "screen" and (self.window_tools or "ax.elements" in self.capabilities)
+        )
 
     def pointer(self):
         """The pointer lane, only for a remote client capturing one target app

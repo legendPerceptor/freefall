@@ -7856,6 +7856,13 @@ class Brain:
             self.feedback.append(COPY_IS_PICTURE.format(line=cmd.as_written, keys=f"{mod}+c"))
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
+        if (cmd.verb == "double" and res.error is None and self.cfg.window_tools == "dynamic"
+                and self._opened == "com.huawei.hmos.filemanager" and res.opened_app == "com.huawei.hmos.videoplayer"):
+            self._opened = res.opened_app
+            self.extra_images = []
+            self.table = None
+            self.feedback.append("Video player opened. Check playback on its new frame before done.")
+            self.interrupt("window changed")
         if cmd.verb == "open" and res.error is None:
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
