@@ -977,6 +977,8 @@ def not_installed(name: str, guess: str | None = None) -> str:
 
 
 WINDOW_HINTS = {
+    "completion_unverified": "Completion not verified. Inspect the latest window. A previous draft or message "
+    "is not evidence of a new action. Check the editable draft for an attachment. Never resend to verify.",
     "unsupported_window_command": "Unsupported window command. Choose a supported control or menu instead.",
     "open_not_found": "No such application. Check its actual installed name. Use a file picker for files.",
     "editable_focus_missing": "No matching editable focus. Inspect a fresh frame and focus the intended field.",
@@ -988,6 +990,19 @@ WINDOW_LEGACY = {
     "bad_command: no app has that name": "open_not_found",
     "stale_target: no matching editable focus": "editable_focus_missing",
 }
+
+
+async def wait_for_window_refresh(ring, seq, killswitch):
+    # Frames received while a command was in flight can still show the old
+    # window. Allow one extra interval for app activation, never replay input.
+    latest = ring.newest()
+    barrier = max(seq, latest.seq) if latest else seq
+    for _ in range(2):
+        if killswitch.stopped:
+            break
+        if await ring.wait_for(lambda f: f.seq > barrier, 5):
+            return True
+    return False
 
 
 def window_refusal(error, mode, enabled):
@@ -1825,7 +1840,17 @@ class SessionBrain(Brain):
             elif held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
-                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+                if s.mode == "drive" and self.cfg.window_tools and timing.extra.get("verdict") != "deny":
+                    self.table = None
+                    self.extra_images = []
+                    if await wait_for_window_refresh(s.ring, frame.seq, self.killswitch):
+                        self.feedback.append(
+                            "The target changed. Check the new window for the effect of the previous action "
+                            "before doing anything else. Do not repeat a send, submission or write."
+                        )
+                    elif not self.killswitch.stopped:
+                        self.killswitch.trigger("no fresh frame")
+                elif not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (timing.extra.get("verdict") != "deny"
                   and (code := window_refusal(error, s.mode, self.cfg.window_tools))):
@@ -1838,7 +1863,7 @@ class SessionBrain(Brain):
                     self._window_open_missed = True
                 if code == "input_unverified":
                     self.window_readback_only = True
-                if code in ("input_unverified", "ax_focus_failed", "editable_focus_missing"):
+                if code in ("input_unverified", "ax_focus_failed", "editable_focus_missing", "completion_unverified"):
                     newest = s.ring.newest()
                     after = newest.seq if newest else frame.seq
                     if not await s.ring.wait_for(lambda f: f.seq > after, 5):

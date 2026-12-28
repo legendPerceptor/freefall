@@ -412,3 +412,93 @@ def test_window_prompt_replaces_desktop_commands_and_keeps_safety():
         assert "cmd+space" not in prompt and "hold mouse" not in prompt and "press KEY" not in prompt
         assert ('open "App name"' in prompt) == (binding == "dynamic")
     assert "press KEY" in system_prompt(platform="macos")
+
+
+def test_unverified_write_never_replays_or_submits(monkeypatch, tmp_path):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"], target_app="org.demo", confirmations=False)
+
+        def push():
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+
+        push()
+        model = FakeProvider(script=['type "abc"\npress return', 'type "abc"', 'press return', 'say "请核对"'])
+        b = s.brain(model=model)
+        b.cfg.replan_check = False
+        b.cfg.max_turns = 4
+        b._settle = AsyncMock()
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            line = data["cmds"][0]["line"]
+            sent.append(line)
+            if line.startswith("type"):
+                asyncio.get_running_loop().call_later(0.05, push)
+                return dict(ok=False, error="input_unverified")
+            return dict(ok=True)
+
+        s.request = reply
+        await b.run("输入abc")
+        assert b.window_readback_only
+        assert len(model.calls) >= 3
+        assert [line for line in sent if not line.startswith("say")] == ['type "abc"']
+
+    asyncio.run(run())
+
+
+def test_window_refresh_rejects_inflight_frames_and_bounds_wait():
+    from types import SimpleNamespace
+    from freefall.server.dispatch import wait_for_window_refresh
+
+    async def run():
+        stop = SimpleNamespace(stopped=False)
+        frame = SimpleNamespace(seq=11)
+        ring = SimpleNamespace(newest=lambda: frame, wait_for=AsyncMock(side_effect=[None, SimpleNamespace(seq=12)]))
+        assert await wait_for_window_refresh(ring, 9, stop)
+        predicate, timeout = ring.wait_for.await_args.args
+        assert timeout == 5 and not predicate(frame) and predicate(SimpleNamespace(seq=12))
+        ring.wait_for = AsyncMock(return_value=None)
+        assert not await wait_for_window_refresh(ring, 10, stop)
+        assert ring.wait_for.await_count == 2
+        stop.stopped = True
+        assert not await wait_for_window_refresh(ring, 10, stop)
+        assert ring.wait_for.await_count == 2
+
+    asyncio.run(run())
+
+
+def test_unverified_done_replans_on_fresh_evidence(monkeypatch, tmp_path):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1"], target_app="org.demo")
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        model = FakeProvider(script=['done "draft"', 'done "verified editor"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = False
+        brain.cfg.max_turns = 2
+        brain._settle = AsyncMock(return_value=False)
+        brain._verify_done = AsyncMock(return_value=1.0)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            item, = data["cmds"]
+            sent.append(item["frame_seq"])
+            if len(sent) == 1:
+                asyncio.get_running_loop().call_later(0.1, s.ring.push, Frame(b"", 128, 96, s.clock.now()))
+                return dict(ok=False, error="completion_unverified")
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Verify draft")
+        assert sent == [1, 2], (sent, result)
+        assert "Completion not verified" in model.calls[1]["messages"][-1].content
+        assert result.status == "done"
+
+    asyncio.run(run())

@@ -325,6 +325,13 @@ open "filename.mp4"   (only a desktop video explicitly named in the task; use Fi
         os_name="HarmonyOS PC", modifier="ctrl", draw="", draw_in_app="",
         shortcuts="- Only use listed commands. Use visible menus for other actions. Never use system shortcuts.",
     )
+    prompt += """
+For a read-only request or an already satisfied setting, report the observed state.
+For a requested change, verify the effect on a fresh frame before done. Historical drafts, messages,
+calculator history and collapsed labels alone do not prove completion. For attachments check the
+editable draft and requested file together. Never repeat a possibly completed send to obtain evidence.
+If uncertain, inspect the current result or ask for clarification instead of claiming success.
+"""
     return prompt + (ELEMENT_PROMPT if elements else "") + _language_hint(language)
 
 
