@@ -885,7 +885,12 @@ class LineParser:
         # resulting numbered command still passes the normal parser and gate.
         if self.screen_buttons and self.window_planning and not self.window_chain and stripped.startswith("tap "):
             try:
-                label = json.loads(stripped[4:])
+                text = stripped[4:].strip()
+                label, end = json.JSONDecoder().raw_decode(text)
+                if end < len(text):
+                    xy = self.screen_buttons.get(label) if isinstance(label, str) else None
+                    if not xy or text[end:] != f" @{xy[0]},{xy[1]}":
+                        label = None
             except (ValueError, RecursionError):
                 label = None
             point = self.screen_buttons.get(label) if isinstance(label, str) else None

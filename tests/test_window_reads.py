@@ -1740,14 +1740,19 @@ def test_pending_plan_requires_same_scope_fresh_observation_and_safe_action():
     assert PendingPlan("a", old, before, prefix, [click]).resolve("a", new, after) is None
 
 
-@pytest.mark.parametrize("next_step", ["press #2", "click 67 25", "scroll 60 40 0 150"])
+@pytest.mark.parametrize("next_step", [
+    "press #2", "click 67 25", "scroll 60 40 0 150", 'type #1 "updates"', 'type "updates"'])
 def test_uncertain_search_input_can_navigate_on_fresh_frame(monkeypatch, tmp_path, next_step):
     from freefall.providers.fake import FakeProvider
     from freefall.types import Frame
     monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
 
     async def run():
-        s = await session(capabilities=["window.read.v1", "window.chain.v1"], confirmations=False)
+        retry = next_step.startswith("type")
+        caps = ["window.read.v1", "window.chain.v1"]
+        if retry:
+            caps.append("window.search_retry.v1")
+        s = await session(capabilities=caps, confirmations=False)
         s.bound_window = "panel"
 
         async def push(seq):
@@ -1771,13 +1776,18 @@ def test_uncertain_search_input_can_navigate_on_fresh_frame(monkeypatch, tmp_pat
             sent.append(item)
             if len(sent) == 1:
                 asyncio.get_running_loop().call_later(0.04, lambda: asyncio.create_task(push(2)))
-                return dict(ok=False, error="input_unverified", observed=dict(error_detail="readback_mismatch"))
+                detail = "search_readback_mismatch" if retry else "readback_mismatch"
+                return dict(ok=False, error="input_unverified", observed=dict(error_detail=detail))
             await push(len(sent) + 1)
             return dict(ok=True)
 
         s.request = reply
         await brain.run("Search for updates and check the setting")
         assert [item["line"] for item in sent] == ['type #1 "updates"', next_step, 'done "checked"']
+        if retry:
+            assert not sent[0].get("search_retry") and sent[1]["search_retry"]
+            assert "One search retry" in model.calls[1]["messages"][-1].content
+            assert not brain._uncertain_writes
         assert not sent[0].get("ax_only")
         assert sent[1]["frame_seq"] > sent[0]["frame_seq"] and "after_cmd" not in sent[1]
         assert "latest screenshot" in model.calls[1]["messages"][-1].content
@@ -1799,6 +1809,13 @@ def test_uncertain_input_blocks_duplicate_and_submit_but_not_a_different_editor(
     assert all(guard.blocks(cmd, frame, current) for cmd in cmds[:-1])
     assert not guard.blocks(cmds[-1], frame, current)
     assert "abc" not in repr(vars(guard))
+    retry = UnverifiedWrite(cmds[0], 1, search=True)
+    assert retry.can_retry(cmds[0], frame, current) and retry.can_retry(cmds[1], frame, current)
+    assert not any(retry.can_retry(cmd, frame, current) for cmd in cmds[2:])
+    assert not retry.can_retry(cmds[0], Frame(b"", 128, 96, 1, seq=1), current)
+    assert not guard.can_retry(cmds[0], frame, current)
+    rows[1]["value"] = "existing"
+    assert not retry.can_retry(cmds[1], frame, current)
 
 
 @pytest.mark.parametrize("case", ["standalone", "linked", "legacy", "changed"])
@@ -1957,3 +1974,131 @@ def test_scroll_loop_warns_on_revisits_and_resets_on_navigation():
     assert scroll(110, "dialog")[0] == "warn"
     progress.record("dialog", Frame(b"", 64, 48, 0), None, [("click", 1)], False)
     assert not scroll(110, "dialog")
+
+
+def test_dialog_review_requires_ack_and_same_origin():
+    from freefall.brain.window_progress import ActionReview
+    from freefall.types import Frame
+    from freefall.act.executor import ExecResult
+    from freefall.commands import parse_line
+    r = ActionReview("Send document to the group")
+    for seq, name in enumerate(["Open", "Keep both"], 1):
+        f = Frame(b"prior", 128, 96, seq, seq=seq)
+        f.meta["screen_buttons"] = [dict(title=name, x=40, y=30)]
+        c = parse_line("click 40 30")
+        r.remember("app", True, "screen", f, None, [(c, ExecResult(c, posted_t=seq))])
+    now = Frame(b"current", 128, 96, 4, seq=4)
+    assert not r.review_due("app", True, now)
+    assert r.review_due("app", False, now)
+    note, images = r.evidence(now)
+    assert "keep both" in note and "numeric suffix" in note and [i.seq for i in images] == [4, 1, 2]
+    assert not r.review_due("app", False, now)
+    r.remember("app", True, "screen", f, None, [(c, ExecResult(c, posted_t=2, error="stale_target"))])
+    assert not r.review_due("app", False, now)
+    assert not r.review_due("other", False, now) and not r.dialog
+
+
+@pytest.mark.parametrize("case", ["panel", "drag", "dialog", "screen_dialog", "escape", "select_drag"])
+def test_dynamic_panel_drag_and_return_review(monkeypatch, tmp_path, case):
+    from io import BytesIO
+    from PIL import Image
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1", "screen.controls.v1",
+                                        "screen.sequence.v1", "screen.drag.v1", "screen.panel.v1"])
+        data = BytesIO()
+        Image.new("RGB", (128, 96), "white").save(data, "JPEG")
+
+        def push():
+            f = Frame(data.getvalue(), 128, 96, s.clock.now())
+            f.meta["screen_buttons"] = [dict(title=str(n), x=10*n, y=30) for n in range(1, 6)]
+            s.ring.push(f)
+        push()
+        done = 'done "verified"'
+        if case == "panel":
+            taps = [f'tap "{i}" @{10*i},30' for i in [1, 2, 3, 4, 5] * 4]
+            script = ['plan {"judge":"initial","remaining":"read result"}\n' + "\n".join(taps), done, done]
+        elif case == "drag":
+            script = ["drag 18 20 18 64", "drag 34 20 34 64", done]
+        elif case == "select_drag":
+            script = ["drag 18 20 18 64", "click 20 30", "drag 34 20 34 64", done]
+        elif case == "escape":
+            script = ["press escape", done]
+        elif case == "screen_dialog":
+            s.state["frontmost_app"] = "chat"
+            script = ["click 10 30", "click 20 30", "click 30 30", done]
+        else:
+            s.suspended_window = "chat"
+            script = ["click 20 30", "click 30 30", done]
+        model = FakeProvider(script=script)
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 4
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item)
+            if case == "screen_dialog":
+                s.state["frontmost_app"] = "picker" if len(sent) < 3 else "chat"
+            if case == "dialog" and len(sent) == 2:
+                s.suspended_window, s.bound_window = None, "chat"
+            push()
+            return dict(ok=True)
+        s.request = reply
+        task = {"panel": "Use the visible buttons", "drag": "Move object down", "dialog": "Send my file",
+                "select_drag": "Move an object", "escape": "Dismiss the menu",
+                "screen_dialog": "Send my file"}[case]
+        result = await brain.run(task)
+        assert result.status == "done", (sent, result)
+        if case == "panel":
+            assert len(sent) == 21 and sent[19]["action_index"] == 20 and sent[19]["turn_id"] == 1
+            assert "Judge the original" in model.calls[-1]["messages"][0].content
+        elif case == "drag":
+            assert not sent[0].get("system_drag") and sent[1]["system_drag"]
+            assert "no visible movement" in model.calls[1]["messages"][-1].content
+        elif case == "escape":
+            assert [c["line"] for c in sent] == ["press escape", done]
+        elif case == "select_drag":
+            assert not sent[1].get("system_drag") and sent[2]["system_drag"]
+        elif case == "screen_dialog":
+            assert "system picker" in model.calls[1]["messages"][-1].content
+            assert model.calls[3]["images"] == 3
+        else:
+            assert "numeric suffix" in model.calls[2]["messages"][0].content
+            assert model.calls[2]["images"] == 3
+    asyncio.run(run())
+
+
+def test_copied_tap_requires_exact_coordinate_suffix():
+    parser = LineParser(window_planning=True, screen_buttons={"Key": (40, 30)}, width=128, height=96)
+    good, bad = parser.feed('tap "Key" @40,30\ntap "Key" @41,30\n')
+    assert good.raw == "click 40 30" and isinstance(bad, Rejected)
+
+
+def test_menu_zoom_once_and_drag_retry_expires_on_context_change():
+    from freefall.brain.window_progress import ActionReview
+    from freefall.types import Frame
+    from freefall.act.executor import ExecResult
+    from freefall.commands import parse_line
+    review = ActionReview("Upload a file")
+    cmd = parse_line("click 40 30")
+    for seq in (1, 2):
+        frame = Frame(b"", 128, 96, seq, seq=seq)
+        review.remember("app", False, "app", frame, None, [(cmd, ExecResult(cmd, posted_t=seq))])
+    now = Frame(b"", 128, 96, 3, seq=3)
+    assert review.menu_zoom("app", now) == (40, 30)
+    assert review.menu_zoom("app", now) is None
+    assert review.screen_origin("picker", now) == ("app", True)
+    assert review.screen_origin("picker", Frame(b"", 128, 96, 90)) == ("picker", False)
+    review.drag_retry = ("app", 128, 96, 2)
+    review.misses = 1
+    assert review.retry_ready("app", now)
+    assert not review.retry_ready("other", now)
+    assert not review.retry_ready("app", now)

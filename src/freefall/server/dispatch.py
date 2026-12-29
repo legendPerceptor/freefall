@@ -381,6 +381,7 @@ class WireSink(Executor):
         # Set only around a planner dispatch. A receipt links two successful
         # wire commands, never a retry, a skipped line or a different turn.
         self.window_step = None
+        self.retry_drag = False
         self.window_detail = None
         self.window_acked = None
         self.window_receipt = None
@@ -487,13 +488,20 @@ class WireSink(Executor):
             mode=mode,
         )
         sequence = ("screen.sequence.v1" in s.capabilities and
-                    (cmd.verb in ("click", "type") or cmd.raw.lower() in ("press ctrl+a", "press enter", "press return")
+                    (cmd.verb in ("click", "type") or (cmd.verb == "drag" and "screen.drag.v1" in s.capabilities)
+                     or cmd.raw.lower() in ("press ctrl+a", "press enter", "press return", "press escape")
                      or ("screen.clipboard.v1" in s.capabilities and cmd.raw.lower() in ("press ctrl+c", "press ctrl+v"))))
         if self.window_step and mode == "drive" and (s.target_app or s.bound_window or sequence):
             turn, index, expected_id = self.window_step
             previous, self.window_receipt = self.window_receipt, None
             if s.cmd_id == expected_id and cmd.verb in MUTATING and cmd.verb != "open":
                 item.update(turn_id=turn, action_index=index)
+                if cmd.args.get("search_retry") and cmd.verb in ("type", "el_type"):
+                    if index != 1 or "window.search_retry.v1" not in s.capabilities:
+                        return ExecResult(cmd, error="stale_target")
+                    item["search_retry"] = True
+                if cmd.verb == "drag" and self.retry_drag and "screen.drag.v1" in s.capabilities:
+                    item["system_drag"] = True
                 if previous and previous[:3] == (turn, index - 1, frame.seq):
                     item["after_cmd"] = previous[3]
                 elif sequence and index > 1 and not (s.target_app or s.bound_window):
@@ -1029,6 +1037,7 @@ WINDOW_DETAILS = {
     "write_precondition_changed": "The write was not issued. Check the current value and focus first.",
     "write_ack_missing": "Write acknowledgement missing. Only inspect the result. Do not submit.",
     "readback_mismatch": "The readback did not match. Do not repeat the write.",
+    "search_readback_mismatch": "Query not confirmed. Check the latest screenshot for results or an empty search field.",
     "clipboard_unchanged": "Clipboard unchanged. Check the selection before copying again.",
     "clipboard_owner_pending": "Clipboard source did not stabilize. Do not paste.",
     "clipboard_window_changed": "No current copy in this foreground window. Verify the source and destination.",
@@ -1861,6 +1870,7 @@ class SessionBrain(Brain):
         if self.cfg.window_chain:
             self.executor.window_detail = None
             self.executor.window_step = (timing.turn, timing.index, s.cmd_id)
+            self.executor.retry_drag = getattr(self, "_retry_drag", False)
         try:
             # The risk check already read the planner's line; from here on
             # the line is what the client runs (a bare domain as its link).
@@ -1980,8 +1990,9 @@ class SessionBrain(Brain):
                     self.extra_images = []
                     if await wait_for_window_refresh(s.ring, frame.seq, self.killswitch):
                         self.feedback.append(
-                            "The target changed. Check the new window for the effect of the previous action "
-                            "before doing anything else. Do not repeat a send, submission or write."
+                            "The attempted step was not dispatched. A selection or enabled button may have "
+                            "changed appearance. Check the latest screen and continue from the first unmet step. "
+                            "Keep a correct selection. Do not repeat a send, submission or write."
                         )
                     elif not self.killswitch.stopped:
                         self.killswitch.trigger("no fresh frame")
@@ -1993,10 +2004,15 @@ class SessionBrain(Brain):
                     self.killswitch.trigger("window recovery limit reached")
                     return
                 self._recoveries += 1
-                self.feedback.append(WINDOW_HINTS[code])
+                search = (code == "input_unverified" and self.cfg.window_chain
+                          and "window.search_retry.v1" in s.capabilities
+                          and self.executor.window_detail == "search_readback_mismatch"
+                          and not cmd.args.get("search_retry") and cmd.verb in ("type", "el_type"))
+                if not search:
+                    self.feedback.append(WINDOW_HINTS[code])
                 if code == "input_unverified":
                     scope = getattr(self, "_window_scope", None)
-                    self._uncertain_writes[scope] = UnverifiedWrite(cmd, frame.seq)
+                    self._uncertain_writes[scope] = UnverifiedWrite(cmd, frame.seq, search=search)
                     self._pending_plan = None
                     self._window_check = ""
                     self._window_review = False
@@ -2449,6 +2465,9 @@ class SessionBrain(Brain):
             self._window_scope = sink.s.target_app or sink.s.bound_window or (
                 "screen", self.frontmost_app() or "", self._window_open_missed)
             self._temporary_screen = bool(sink.s.suspended_window)
+            self._review_owner = sink.s.suspended_window or sink.s.bound_window or sink.s.target_app
+            self._screen_drag = "screen.drag.v1" in sink.s.capabilities
+            self._screen_panel = "screen.panel.v1" in sink.s.capabilities
             if sink.s.view_start:
                 self._window_scope = (self._window_scope, sink.s.view_start)
             self._screen_controls = "screen.controls.v1" in sink.s.capabilities
@@ -2469,7 +2488,7 @@ class SessionBrain(Brain):
                 if answer:
                     self._done_summary += "\n" + answer
             if self._screen_results and not self._done_summary:
-                self.feedback.append("Last batch in order: " + ", ".join(self._screen_results[-6:]) +
+                self.feedback.append("Last batch in order: " + ", ".join(self._screen_results[-24:]) +
                                      ". Sent is not proof of effect. Read the current visible result and continue "
                                      "from the first missing step. Preserve any correct prefix; do not reset it.")
             if self._window_observation and not self._done_summary and not self.killswitch.stopped:

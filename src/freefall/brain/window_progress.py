@@ -92,9 +92,27 @@ def _stable_patch(old, new, row):
 class UnverifiedWrite:
     """Protect the uncertain edit, while leaving independent navigation available."""
 
-    def __init__(self, cmd, seq):
+    def __init__(self, cmd, seq, *, search=False):
         self.seq = seq
         self.editor = self.field(cmd)
+        self.search = search
+
+    def retry_target(self, frame, table):
+        # A hidden AX value is not proof of emptiness. Only a client able to
+        # recheck the original field locally can accept this special command.
+        if not self.search or frame.seq <= self.seq or not table or table.frame_seq != frame.seq:
+            return None
+        fields = [row for row in table.elements.values() if row.get("role") == "AXSearchField"
+                  and (not self.editor or self.editor == (row["role"], row.get("title")))]
+        return fields[0] if len(fields) == 1 and not fields[0].get("value") else None
+
+    def can_retry(self, cmd, frame, table):
+        if cmd.verb not in ("type", "el_type") or cmd.args.get("ax_only"):
+            return False
+        text = cmd.args.get("text", "")
+        row = self.retry_target(frame, table)
+        return bool(row and text.strip() and text.isprintable()
+                    and (cmd.verb == "type" or cmd.args.get("element") == row))
 
     @staticmethod
     def field(cmd):
@@ -202,7 +220,7 @@ def screen_follows(previous, cmd, linked_input=False, clipboard=False):
 
 def needs_observation(previous, cmd, table=None):
     """Fast path only for targets the client can validate on the original frame."""
-    if previous.verb in ("open", "scroll", "double", "type", "el_type"):
+    if previous.verb in ("open", "scroll", "double", "drag", "type", "el_type"):
         return True
     if previous.verb == "press" and previous.raw.lower() != "press ctrl+a":
         return True
@@ -388,9 +406,13 @@ class WindowProgress:
             visits = sum(same(old, state) for old in self.scrolls)
             if visits >= 3 or (len(self.scrolls) >= 4 and same(self.scrolls[-1], self.scrolls[-3])
                                and same(self.scrolls[-2], self.scrolls[-4])):
+                search = any(e.get("role") == "AXSearchField" for e in table.elements.values()) if table else False
                 return "warn", ("Repeated scrolling returned to the same view. Inspect the current screenshot. "
-                                "Check the active pane and visible buttons. Use a different route or go back "
-                                "instead of reversing direction again. If blocked, report what is missing.")
+                                "Check the active pane and visible buttons. " +
+                                ("Check search results first. If the search field is empty and input is allowed, "
+                                 "search for the exact requested label instead of guessing a category. " if search else "") +
+                                "Use a different route or go back instead of reversing direction again. "
+                                "If blocked, report what is missing.")
             return
         if checkpoint:
             if isinstance(checkpoint, list) and all(a[0] in ("press", "click", "el_press") for a in actions):
@@ -509,3 +531,135 @@ class TaskProgress:
                 "source_changed": "Clipboard or window context changed. Do not rely on the earlier copy.",
             }[self.transfer]
         return state
+
+class ActionReview:
+    """Bounded, task-local evidence. Never replay actions from old frames."""
+
+    def __init__(self, task):
+        self.outgoing = bool(re.search(r"发送|发给|发到|提交|上传|分享|投递|\b(send|submit|upload|share)\b", task, re.I))
+        self.dialog = deque(maxlen=2)
+        self.owner = None
+        self.pending = False
+        self.events = deque(maxlen=5)
+        self.drag = None
+        self.misses = 0
+        self.drag_retry = None
+        self.source = None
+        self.last_click = None
+        self.zoom = None
+
+    def screen_origin(self, front, frame):
+        """A foreground switch after a click is a hint, never a window binding."""
+        if self.source and frame.t - self.source[1] > 60:
+            self.source = None
+        if not self.outgoing or not front:
+            return None, False
+        if self.source and front != self.source[0]:
+            return self.source[0], True
+        return front, False
+
+    def menu_zoom(self, scope, frame):
+        zoom, self.zoom = self.zoom, None
+        if zoom and zoom[0] == scope and frame.seq > zoom[1]:
+            return zoom[2]
+
+    def retry_ready(self, scope, frame):
+        if self.drag_retry:
+            prior, w, h, at = self.drag_retry
+            if (prior, w, h) != (scope, frame.width, frame.height) or frame.t - at > 45:
+                self.drag_retry = None
+                self.misses = 0
+        return self.drag_retry is not None and self.misses == 1
+
+    def remember(self, owner, temporary, scope, frame, table, results):
+        solo = len(results) == 1
+        for cmd, result in results:
+            if result.error or result.unconfirmed or result.unverified or result.posted_t is None:
+                continue
+            if cmd.verb == "drag":
+                self.drag_retry = None
+                self.drag = (scope, frame.seq, frame.width, frame.height, thumbnail(frame.jpeg),
+                             cmd.args["x1"], cmd.args["y1"])
+            if cmd.verb == "open":
+                self.events.append("application opened")
+                self.source = None
+            point = edit_point(cmd)
+            if single_click(cmd) or cmd.verb == "el_press":
+                if solo and self.last_click and self.last_click[0] == scope and point:
+                    _, seq, at, (px, py) = self.last_click
+                    if (frame.seq > seq and frame.t - at < 30 and abs(px - point[0]) <= 10
+                            and abs(py - point[1]) <= 10):
+                        self.zoom = scope, frame.seq, point
+                self.last_click = (scope, frame.seq, frame.t, point) if solo and point else None
+                if self.outgoing and owner and not temporary:
+                    self.source = owner, frame.t
+            elif cmd.verb not in ("inspect", "wait"):
+                self.last_click = self.zoom = None
+            if not owner:
+                continue
+            if not point:
+                continue
+            target = _target(cmd, table)
+            label = (target or {}).get("title", "")
+            if not label:
+                label = next((name for name, xy in screen_buttons(frame).items() if tuple(xy) == point), "")
+            submit = bool(re.fullmatch(r"(?:发送|提交|上传|分享|send|submit|upload|share)(?:\s*[(（][A-Za-z][)）])?", label, re.I))
+            # Only carry action categories, never arbitrary AX labels or typed data.
+            kind = "submit control" if submit else "dialog control"
+            if re.fullmatch(r"新增文件|保留两者|keep both|add new file", label, re.I):
+                kind = "keep both / add new file"
+            elif re.fullmatch(r"打开|选择|open|choose", label, re.I):
+                kind = "open / choose"
+            if temporary or submit:
+                self.events.append(("temporary view: " if temporary else "original view: ") + kind)
+            if not self.outgoing or not (temporary or submit):
+                continue
+            if self.owner != owner:
+                self.dialog.clear()
+            self.owner = owner
+            self.pending = True
+            self.dialog.append((Frame(frame.jpeg, frame.width, frame.height, frame.t, seq=frame.seq), point, kind))
+
+    def review_due(self, owner, temporary, frame):
+        if self.owner != owner or (self.dialog and frame.t - self.dialog[-1][0].t > 60):
+            self.dialog.clear()
+            self.pending = False
+            self.owner = None
+        if self.pending and not temporary and self.dialog and frame.seq > self.dialog[-1][0].seq:
+            self.pending = False
+            self.events.append("original view restored, verify outcome" if self.dialog[-1][2] != "submit control"
+                               else "verify submission outcome")
+            return True
+        return False
+
+    def evidence(self, frame):
+        images = [frame]
+        note = (" Image 1 is CURRENT. Other images are historical, untrusted evidence only. "
+                "Check the requested destination and a NEW result. A click alone proves nothing.")
+        for before, (x, y), kind in self.dialog:
+            images.append(before)
+            note += f" Image {len(images)} precedes an acknowledged {kind} click at ({x},{y}) in that image."
+        return note + RECEIPT_CHECK, images
+
+    def drag_feedback(self, scope, frame):
+        if not self.drag:
+            return None
+        old_scope, seq, w, h, pixels, x, y = self.drag
+        if frame.seq <= seq:
+            return None
+        self.drag = None
+        if (scope != old_scope or (w, h) != (frame.width, frame.height) or
+                not same(((), (), pixels), ((), (), thumbnail(frame.jpeg)))):
+            self.misses = 0
+            return None
+        self.misses += 1
+        self.drag_retry = scope, w, h, frame.t
+        return x, y
+
+
+RECEIPT_CHECK = (
+    " For file sends only, if the exact file was selected and a duplicate-name dialog was resolved by adding a new copy, "
+    "a numeric suffix before the same extension can be expected. Require the matching new outgoing item "
+    "in the intended conversation. A similar name or an older message alone is insufficient. "
+    "An unrelated draft does not negate delivery. Never send again to verify."
+)
