@@ -850,14 +850,16 @@ class LineParser:
                         raise ValueError
                     plan["remaining"] = "; ".join(steps) or "none"
                 if (self.count or self.window_plan or not isinstance(plan, dict)
-                        or set(plan) - {"target", "remaining"} != {"intent", "expect", "judge", "evidence"}
+                        or not plan or set(plan) - {"intent", "expect", "judge", "evidence", "target", "remaining"}
                         or not all(isinstance(v, str) and v.isprintable() and v.strip() and len(v) <= 160
                                    for v in plan.values())
-                        or plan["judge"] not in ("initial", "success", "failed", "uncertain")):
+                        or plan.get("judge", "uncertain") not in ("initial", "success", "failed", "uncertain")):
                     raise ValueError
             except (ValueError, RecursionError):
                 self.count += 1
                 return [Rejected("plan", "Use one short JSON plan before commands.", self.count - 1)]
+            # Missing planner notes are not failed commands. Never infer success.
+            plan.setdefault("judge", "uncertain")
             self.window_plan = plan
             return []
         # A negotiated list read is a read-only inspection. Reuse the normal

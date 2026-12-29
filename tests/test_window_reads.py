@@ -624,7 +624,7 @@ def test_dynamic_playback_retargets_done_without_replaying_double(monkeypatch, t
 @pytest.mark.parametrize("lines", [
     ["click 60 25", "press ctrl+a", "press ctrl+c"],
     ["click 60 25", "drag 38 23 70 28"],
-    ["click 60 25", 'type "demo"'],
+    ["click 60 25", "press ctrl+a"],
 ])
 def test_window_sequences_reach_the_client_in_order(monkeypatch, tmp_path, lines):
     from freefall.providers.fake import FakeProvider
@@ -835,6 +835,10 @@ def test_window_plan_is_metadata_only():
     legacy = LineParser()
     legacy.feed(plan + "\n")
     assert not legacy.window_plan
+    for metadata in ({"judge": "uncertain"}, {"intent": "verify"}, {"judge": "success", "remaining": []}):
+        parser = LineParser(window_chain=True)
+        cmd, = parser.feed("plan " + json.dumps(metadata) + "\nclick 10 20\n")
+        assert cmd.index == 0 and parser.window_plan["judge"] == metadata.get("judge", "uncertain")
 
 
 @pytest.mark.parametrize("current", [True, False])
@@ -1074,8 +1078,7 @@ def test_focus_retry_observes_a_new_frame_before_typing(monkeypatch, tmp_path, d
 
         push()
         pair = 'click 60 25\ntype "abc"'
-        visual = detail == "visual_focus_check"
-        model = FakeProvider(script=([pair] if visual else [pair, pair]) + ['type "abc"', 'done "verified"'])
+        model = FakeProvider(script=[pair, 'type "abc"', 'type "abc"', 'done "verified"'])
         brain = s.brain(model=model)
         brain.cfg.replan_check = brain.cfg.verify_done = False
         brain.cfg.max_turns = 4
@@ -1094,20 +1097,15 @@ def test_focus_retry_observes_a_new_frame_before_typing(monkeypatch, tmp_path, d
 
         s.request = reply
         result = await brain.run("Enter abc in the search box")
-        if visual:
-            assert "No text sent" in model.calls[1]["messages"][-1].content
-            assert [(c["turn_id"], c["line"]) for c in sent[:3]] == [
-                (1, "click 60 25"), (1, 'type "abc"'), (2, 'type "abc"')
-            ], (sent, result)
-            assert "after_cmd" not in sent[2]
-            assert sent[2]["frame_seq"] > sent[1]["frame_seq"]
-            return
-        assert [(c["turn_id"], c["line"]) for c in sent[:4]] == [
-            (1, "click 60 25"), (1, 'type "abc"'), (2, "click 60 25"), (3, 'type "abc"')
+        assert result.status == "done"
+        assert "No text sent yet" in model.calls[1]["messages"][-1].content
+        hint = "No text sent" if detail == "visual_focus_check" else "AX cannot confirm editability"
+        assert hint in model.calls[2]["messages"][-1].content
+        assert [(c["turn_id"], c["line"]) for c in sent[:3]] == [
+            (1, "click 60 25"), (2, 'type "abc"'), (3, 'type "abc"')
         ], (sent, result)
-        assert "AX cannot confirm editability" in model.calls[1]["messages"][-1].content
-        assert "after_cmd" in sent[1] and "after_cmd" not in sent[3]
-        assert sent[3]["frame_seq"] > sent[2]["frame_seq"]
+        assert all("after_cmd" not in c for c in sent)
+        assert sent[2]["frame_seq"] > sent[1]["frame_seq"] > sent[0]["frame_seq"]
 
     asyncio.run(run())
 
@@ -1196,4 +1194,66 @@ def test_visual_done_prevents_reapplying_format(monkeypatch, tmp_path, finish):
         assert sent == ["click 20 30"] + (["click 80 50"] if finish == "correct" else []) + ['done "verified"'], (sent, result)
         assert result.status == "done"
 
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["verify", "invalid", "malicious", "save", "check_done"])
+def test_window_isolated_completion_and_visual_input(monkeypatch, tmp_path, case):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.demo")
+        def push():
+            s.ring.push(Frame(b"frame", 128, 96, s.clock.now()))
+        push()
+        task = "Change the font to Arial"
+        first = 'plan {"judge":"initial","remaining":"old checklist"}\nclick 60 25\npress ctrl+a\ntype "Arial"\npress enter'
+        goal = 'plan {"judge":"success","remaining":"verify applied"}\n'
+        script = [first, 'type "Arial"']
+        expected = ["click 60 25", "press ctrl+a", 'type "Arial"']
+        if case == "invalid":
+            script += ["plan {"] * 3 + ['done "verified"']
+        elif case == "save":
+            script += [goal.replace("verify applied", "save and verify") + "click 88 20",
+                       'plan {"judge":"success"}\ndone "verified"']
+            expected.append("click 88 20")
+        elif case == "check_done":
+            script += [goal + 'done "verified"']
+        else:
+            script += [goal + "click 88 20"]
+            if case == "malicious":
+                script += ['click 99 33\ndone "bad"', 'plan {"judge":"failed","evidence":"wrong value"}\nclick 80 25',
+                           'plan {"judge":"success"}\ndone "verified"']
+                expected.append("click 80 25")
+            else:
+                script += ['done "verified"']
+        model = FakeProvider(script=script)
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = len(script)
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item)
+            push()
+            return dict(ok=True)
+
+        s.request = reply
+        if case == "check_done":
+            brain._unchanged_since_no_effect = lambda: True
+        result = await brain.run(task)
+        assert [c["line"] for c in sent] == expected + ['done "verified"'], (sent, result)
+        assert result.status == "done", result
+        assert sent[2]["frame_seq"] > sent[1]["frame_seq"] and "after_cmd" not in sent[2]
+        checks = [c for c in model.calls if c["messages"][-1].content == task]
+        assert len(checks) == int(case in ("verify", "invalid", "malicious"))
+        if checks:
+            assert checks[0]["images"] == 1
+            assert "old checklist" not in str(checks[0]["messages"])
     asyncio.run(run())

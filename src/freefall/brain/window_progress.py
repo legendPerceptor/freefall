@@ -1,5 +1,6 @@
 """Bounded progress checks for clients negotiating window.chain.v1."""
 
+import re
 from collections import deque
 from io import BytesIO
 
@@ -111,6 +112,14 @@ class WindowProgress:
                             "If yes, done with the observed result. Otherwise try a different route or explain the blocker.")
 
 
+def verification_only(remaining):
+    # Match a single check, never an actionable list such as "save and verify".
+    return bool(re.fullmatch(
+        r"(?:none|(?:final )?(?:verify|confirm|check)(?: (?:applied|result|completion|formatting|changes|success))?"
+        r"|无|(?:只需|仅需|最后)?(?:验证|确认|核对|检查)(?:结果|是否生效|已应用|格式)?)",
+        remaining.strip().rstrip(".。"), re.I))
+
+
 class TaskProgress:
     """Task-local planner memory. Never retain typed text or clipboard contents."""
 
@@ -122,7 +131,8 @@ class TaskProgress:
     def completion_error(self, plan):
         # Called only for an explicit done. A fresh visual judgment supersedes
         # planner bookkeeping, never the dispatch gate or the device check.
-        if plan.get("judge") == "success" and "remaining" not in plan:
+        if plan.get("judge") == "success" and (
+                "remaining" not in plan or verification_only(plan["remaining"])):
             return None
         remaining = plan.get("remaining", self.remaining)
         if remaining and remaining.casefold() != "none":
