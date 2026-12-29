@@ -1257,3 +1257,181 @@ def test_window_isolated_completion_and_visual_input(monkeypatch, tmp_path, case
             assert checks[0]["images"] == 1
             assert "old checklist" not in str(checks[0]["messages"])
     asyncio.run(run())
+
+def test_window_wrapped_open_only_allows_an_app_name():
+    prefix = 'plan {"judge":"pending","intent":"recover"}<tool_call>\n'
+    parser = LineParser(window_planning=True)
+    cmd, = parser.feed(prefix + '<function=open "WPS Office" />\n')
+    assert cmd.raw == 'open "WPS Office"' and parser.window_plan["judge"] == "uncertain"
+    for line in ('<function=press ctrl+a />', '<function=open "https://example.org" />',
+                 '<function=open "WPS Office" /> click 1 2'):
+        result, = LineParser(window_planning=True).feed(prefix + line + "\n")
+        assert isinstance(result, Rejected)
+
+
+@pytest.mark.parametrize("case", ["select", "recover", "panel", "picker", "bounded"])
+def test_screen_control_replay(monkeypatch, tmp_path, case):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        caps = ["window.read.v1", "window.chain.v1", "screen.controls.v1"]
+        if case == "panel":
+            caps.append("screen.sequence.v1")
+        s = await session(capabilities=caps)
+        def push():
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        push()
+        done = 'plan {"judge":"success","remaining":"none"}\ndone "verified"'
+        task = "Select all in this document"
+        click = 'plan {"target":"doc.docx","judge":"initial"}\nclick 60 25\npress ctrl+a'
+        script = [click]
+        expected = ["click 60 25"]
+        if case == "panel":
+            task = "Select the visible options"
+            keys = ["click 40 30", "click 65 50", "click 75 50", "click 85 50", "click 85 60", "click 95 60"]
+            script = ["\n".join(keys + ["click 4 4"]), done]
+            expected = keys
+        elif case == "picker":
+            script = ["click 60 25\nclick 44 31", done]
+        else:
+            if case in ("recover", "bounded"):
+                script += ["plan {"] * 3 + ["wait 500"]
+            if case == "bounded":
+                script += ["plan {"] * 4
+            else:
+                script += ['plan {"intent":"select all"}\npress ctrl+a', done]
+                expected.append("press ctrl+a")
+        model = FakeProvider(script=script)
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = len(script)
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item)
+            push()
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run(task)
+        if case == "bounded":
+            assert result.status == "stuck" and result.turns == 8, result
+        else:
+            expected.append('done "verified"')
+            assert result.status == "done", (sent, result)
+        assert [c["line"] for c in sent] == expected
+        if case == "panel":
+            assert [c["after_cmd"] for c in sent[1:6]] == [c["cmd_id"] for c in sent[:5]]
+        elif case in ("select", "recover"):
+            assert sent[1]["frame_seq"] > sent[0]["frame_seq"]
+        if case in ("recover", "bounded"):
+            assert sum(call["messages"][-1].content == task for call in model.calls) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["screen", "bound", "refused", "changed", "clicks", "mixed"])
+def test_linked_selection_sequence(monkeypatch, tmp_path, case):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1", "screen.controls.v1", "screen.sequence.v1"],
+                          target_app="org.editor" if case == "bound" else "")
+        def push():
+            frame = Frame(b"", 1280, 853, s.clock.now())
+            if case == "mixed":
+                frame.meta["client_ts"] = 1.0
+                if s.ring.latest(1):
+                    frame.meta["meta_received"] = True
+            s.ring.push(frame)
+        push()
+        prefix = ["click 600 260", "press ctrl+a", "click 230 83", "press ctrl+a"]
+        text = 'type "Times New Roman"'
+        enter = "press enter"
+        finish = 'plan {"judge":"success","remaining":"none"}\ndone "verified"'
+        script = ["\n".join(prefix + [text, enter]), text + "\n" + enter, enter, finish]
+        if case in ("refused", "changed"):
+            script = script[:1]
+        if case == "clicks":
+            prefix = ["click 600 260", "click 420 230"]
+            script = ["\n".join(prefix + ["press enter"]), finish]
+        if case == "mixed":
+            prefix = ["click 663 559", "click 747 559", "click 420 230"]
+            script = ['tap "1"\ntap "2"\nclick 420 230', finish]
+        model = FakeProvider(script=script)
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = len(script)
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item)
+            push()
+            if (case == "refused" and len(sent) == 1) or (case == "changed" and len(sent) == 3):
+                return dict(ok=False, error="stale_target")
+            return dict(ok=True)
+
+        s.request = reply
+        if case == "mixed":
+            async def deliver(frame):
+                await asyncio.sleep(0.005)
+                buttons = [dict(title="1", x=663, y=559), dict(title="2", x=747, y=559)]
+                await s.receive(json.dumps(dict(type="media.frame.meta", data=dict(
+                    seq=frame.seq, width=1280, height=853, screen_buttons=buttons))))
+            delivery = asyncio.create_task(deliver(s.ring.newest()))
+        result = await brain.run("选择当前面板上的选项。" if case == "mixed" else "将当前打开的 doc.docx 全文字体改为 Times New Roman。")
+        if case in ("refused", "changed"):
+            assert [x["line"] for x in sent] == prefix[:1 if case == "refused" else 3]
+            return
+        expected = prefix + ([] if case in ("clicks", "mixed") else [text, enter]) + ['done "verified"']
+        assert [x["line"] for x in sent] == expected, (sent, result)
+        assert result.status == "done"
+        for index, item in enumerate(sent[:len(prefix)]):
+            assert item["turn_id"] == item["frame_seq"] == 1
+            assert item["action_index"] == index + 1
+            assert item.get("after_cmd") == (sent[index - 1]["cmd_id"] if index else None)
+        if case == "mixed":
+            await delivery
+            assert 'tap "1" @663,559' in model.calls[0]["messages"][-1].content
+            assert 'tap "1" @663,559' not in model.calls[1]["messages"][-1].content
+        elif case != "clicks":
+            assert sent[5]["frame_seq"] > sent[4]["frame_seq"] > sent[3]["frame_seq"]
+            assert all("after_cmd" not in item for item in sent[4:])
+            assert "No text sent yet" in model.calls[1]["messages"][-1].content
+            assert "Unsent steps" in model.calls[1]["messages"][-1].content
+    asyncio.run(run())
+
+
+def test_optional_screen_buttons_only_for_matching_frame():
+    from freefall.brain.window_progress import screen_buttons
+    from freefall.types import Frame
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1", "screen.controls.v1", "screen.sequence.v1"])
+        f = Frame(b"", 128, 96, s.clock.now())
+        s.ring.push(f)
+        hints = [dict(title="Alpha", x=81, y=65), dict(title="B", x=1, y=3), dict(title="B", x=11, y=3),
+                 dict(title="C", x=128, y=80), dict(title="D", x=True, y=1)]
+        meta = dict(width=128, height=96, seq=f.seq, screen_buttons=hints)
+        await s.receive(json.dumps(dict(type="media.frame.meta", data=meta)))
+        assert screen_buttons(f) == {"Alpha": (81, 65)}
+        parser = LineParser(window_planning=True, screen_buttons=screen_buttons(f), width=128, height=96)
+        a, b, c = parser.feed('tap "Alpha"\ntap "B"\nclick 24 25\n')
+        assert a.raw == "click 81 65" and isinstance(b, Rejected) and c.raw == "click 24 25"
+        next_frame = Frame(b"", 128, 96, s.clock.now())
+        s.ring.push(next_frame)
+        assert not screen_buttons(next_frame)
+
+    asyncio.run(run())

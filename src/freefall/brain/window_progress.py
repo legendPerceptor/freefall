@@ -7,11 +7,38 @@ from io import BytesIO
 from PIL import Image
 
 
+def screen_buttons(frame):
+    """Resolve unique foreground button names only on the model's own frame."""
+    points = {}
+    for row in (frame.meta or {}).get("screen_buttons", []):
+        if not isinstance(row, dict):
+            continue
+        name, x, y = row.get("title"), row.get("x"), row.get("y")
+        if not (isinstance(name, str) and name.isprintable() and name.strip() and len(name) <= 24
+                and type(x) is int and 0 <= x < frame.width and type(y) is int and 0 <= y < frame.height):
+            continue
+        points[name] = None if name in points else (x, y)
+    return {key: point for key, point in points.items() if point is not None}
+
+
+def single_click(cmd):
+    return cmd.verb == "click" and cmd.args.get("count") == 1 and cmd.args.get("button") == "left"
+
+
+def screen_follows(previous, cmd):
+    """Desktop input: only visible points and select-all have linked receipts."""
+    if single_click(previous):
+        return single_click(cmd) or cmd.raw.lower() == "press ctrl+a"
+    return previous.raw.lower() == "press ctrl+a" and single_click(cmd)
+
+
 def follows(previous, cmd):
     """Mirror WindowSequence.canFollow. A new turn never replays the suffix."""
     if cmd.verb in ("type", "el_type"):
         return ("\n" not in cmd.args["text"] and
                 (previous.verb in ("click", "el_press") or previous.raw.lower() == "press ctrl+a"))
+    if previous.raw.lower() == "press ctrl+a" and single_click(cmd):
+        return True
     if previous.verb == "drag" or previous.raw.lower() == "press ctrl+a":
         return cmd.raw.lower() == "press ctrl+c"
     return previous.verb in ("click", "el_press") and (

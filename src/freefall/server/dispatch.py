@@ -484,13 +484,18 @@ class WireSink(Executor):
             frame_seq=frame.seq,
             mode=mode,
         )
-        if self.window_step and mode == "drive" and (s.target_app or s.bound_window):
+        sequence = ("screen.sequence.v1" in s.capabilities and
+                    (cmd.verb in ("click", "type") or cmd.raw.lower() in ("press ctrl+a", "press enter", "press return")))
+        if self.window_step and mode == "drive" and (s.target_app or s.bound_window or sequence):
             turn, index, expected_id = self.window_step
             previous, self.window_receipt = self.window_receipt, None
             if s.cmd_id == expected_id and cmd.verb in MUTATING and cmd.verb != "open":
                 item.update(turn_id=turn, action_index=index)
                 if previous and previous[:3] == (turn, index - 1, frame.seq):
                     item["after_cmd"] = previous[3]
+                elif sequence and index > 1 and not (s.target_app or s.bound_window):
+                    # Never downgrade a skipped or refused predecessor to a fresh click.
+                    return ExecResult(cmd, error="stale_target")
         if self.drive_task is not None:
             item["task_id"] = self.drive_task[0]  # the app runs a Drive line only for the task it allowed
         if cmd.verb == "inspect" and "collection" in cmd.args:
@@ -565,7 +570,8 @@ class WireSink(Executor):
             if self.window_step and isinstance(detail, str) and detail in WINDOW_DETAILS:
                 self.window_detail = detail
             return refused
-        if s.window_tools and not s.target_app and not s.bound_window and cmd.verb in ("click", "double"):
+        if (s.window_tools and not s.target_app and not s.bound_window
+                and (cmd.verb in ("click", "double") or cmd.raw.lower() == "press ctrl+a")):
             self.window_acked = s.clock.now()
         if "turn_id" in item:
             self.window_acked = s.clock.now()
@@ -1169,6 +1175,15 @@ def task_mode(brain) -> str:
 
 
 class SessionBrain(Brain):
+    async def _waits_before_planning(self, frames, frame, table):
+        frames, frame, table = await super()._waits_before_planning(frames, frame, table)
+        # Desktop controls arrive just after the JPEG. Wait at most 50 ms for
+        # this exact frame, then continue visually even if metadata was lost.
+        if (getattr(self, "_screen_sequence", False) and self.cfg.window_tools == "dynamic"
+                and not self.window_bound() and "client_ts" in frame.meta and not frame.meta.get("meta_received")):
+            await self.executor.s.wait_for_frame_meta(frame)
+        return frames, frame, table
+
     def window_bound(self) -> bool:
         return bool(self.executor.s.bound_window)
 
@@ -2405,6 +2420,8 @@ class SessionBrain(Brain):
             self._window_focus_failed = False
             self._window_scope = sink.s.target_app or sink.s.bound_window or (
                 "screen", self.frontmost_app() or "", self._window_open_missed)
+            self._screen_controls = "screen.controls.v1" in sink.s.capabilities
+            self._screen_sequence = "screen.sequence.v1" in sink.s.capabilities
             candidate = sink.s.state.get("window_candidate")
             self._window_candidate = candidate if isinstance(candidate, str) and candidate.isprintable() else ""
             self._window_observation = None

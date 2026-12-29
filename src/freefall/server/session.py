@@ -1171,6 +1171,13 @@ class Session:
                         f.meta.update(
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
+                        # Optional centers belong to this frame only. Never carry
+                        # a stale button map in persistent client state.
+                        buttons = d.get("screen_buttons")
+                        if (self.window_chain and "screen.sequence.v1" in self.capabilities
+                                and isinstance(buttons, list) and len(buttons) <= 64
+                                and (d.get("width"), d.get("height")) == (f.width, f.height)):
+                            f.meta["screen_buttons"] = buttons
                         # When the pixels were captured (client clock). Only a
                         # real time at or before the frame's own `ts` counts:
                         # _settle trusts it to place the frame after an input.

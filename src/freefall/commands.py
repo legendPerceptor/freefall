@@ -786,6 +786,8 @@ class LineParser:
     window_planning: bool = False
 
     window_plan: dict[str, str] = field(default_factory=dict, init=False)
+    _wrapped_open: bool = field(default=False, init=False)
+    screen_buttons: dict[str, tuple[int, int]] = field(default_factory=dict)
     window_rows: dict[int, str] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
@@ -838,10 +840,23 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
+        # Accept the observed provider wrapper only for one app name. Parse
+        # it through the ordinary open command and all downstream safety gates.
+        if self._wrapped_open:
+            self._wrapped_open = False
+            wrapped = re.fullmatch(r'<function=open ("[^"\\<>:/]{1,100}")\s*/>', stripped)
+            if wrapped:
+                line = stripped = "open " + wrapped[1]
+            else:
+                return [Rejected("open", "Use open with a quoted application name.", self.count)]
         # Planner metadata is never executable and consumes no command slot.
         if (self.window_planning or self.window_chain) and stripped.split(maxsplit=1)[:1] == ["plan"]:
             try:
-                plan = json.loads(stripped[4:])
+                raw = stripped[4:].rstrip()
+                wrapped = raw.endswith("<tool_call>")
+                plan = json.loads(raw.removesuffix("<tool_call>"))
+                if isinstance(plan, dict) and plan.get("judge") == "pending":
+                    plan["judge"] = "uncertain"
                 # A list of pending steps is metadata only. Keep the same length
                 # and single-line limits after converting to the canonical form.
                 if isinstance(plan, dict) and isinstance(plan.get("remaining"), list):
@@ -860,6 +875,7 @@ class LineParser:
                 return [Rejected("plan", "Use one short JSON plan before commands.", self.count - 1)]
             # Missing planner notes are not failed commands. Never infer success.
             plan.setdefault("judge", "uncertain")
+            self._wrapped_open = wrapped
             self.window_plan = plan
             return []
         # A negotiated list read is a read-only inspection. Reuse the normal
@@ -867,6 +883,17 @@ class LineParser:
         # receives structured options separately from the normalized line.
         # Resolve titles only against the table shown to the planner. The
         # resulting numbered command still passes the normal parser and gate.
+        if self.screen_buttons and self.window_planning and not self.window_chain and stripped.startswith("tap "):
+            try:
+                label = json.loads(stripped[4:])
+            except (ValueError, RecursionError):
+                label = None
+            point = self.screen_buttons.get(label) if isinstance(label, str) else None
+            self.count += 1
+            if point is None:
+                return [Rejected(stripped, "No unique button on this frame. Inspect or click its visible center.", self.count - 1)]
+            # The point already uses image pixels, even with a normalized provider.
+            return [parse_line(f"click {point[0]} {point[1]}", width=self.width, height=self.height, index=self.count - 1)]
         if self.window_chain and stripped.startswith('tap '):
             try:
                 # The model may copy a whole row. Only accept a coordinate
