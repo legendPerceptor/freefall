@@ -842,6 +842,13 @@ class LineParser:
         if (self.window_planning or self.window_chain) and stripped.split(maxsplit=1)[:1] == ["plan"]:
             try:
                 plan = json.loads(stripped[4:])
+                # A list of pending steps is metadata only. Keep the same length
+                # and single-line limits after converting to the canonical form.
+                if isinstance(plan, dict) and isinstance(plan.get("remaining"), list):
+                    steps = plan["remaining"]
+                    if not all(isinstance(x, str) and x.strip() for x in steps):
+                        raise ValueError
+                    plan["remaining"] = "; ".join(steps) or "none"
                 if (self.count or self.window_plan or not isinstance(plan, dict)
                         or set(plan) - {"target", "remaining"} != {"intent", "expect", "judge", "evidence"}
                         or not all(isinstance(v, str) and v.isprintable() and v.strip() and len(v) <= 160

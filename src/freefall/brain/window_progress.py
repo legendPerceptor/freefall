@@ -120,6 +120,10 @@ class TaskProgress:
         self.transfer = ""
 
     def completion_error(self, plan):
+        # Called only for an explicit done. A fresh visual judgment supersedes
+        # planner bookkeeping, never the dispatch gate or the device check.
+        if plan.get("judge") == "success" and "remaining" not in plan:
+            return None
         remaining = plan.get("remaining", self.remaining)
         if remaining and remaining.casefold() != "none":
             return 'Unfinished steps remain. Verify the whole goal before reporting remaining="none".'
@@ -131,6 +135,8 @@ class TaskProgress:
         remaining = plan.get("remaining", "")
         if remaining and remaining.casefold() != "none":
             self.remaining = remaining
+        elif remaining and plan.get("judge") == "success":
+            self.remaining = ""
         batch = []
         for cmd, result in results:
             key = cmd.raw.lower() if cmd.verb == "press" else ""

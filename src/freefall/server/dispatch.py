@@ -565,6 +565,8 @@ class WireSink(Executor):
             if self.window_step and isinstance(detail, str) and detail in WINDOW_DETAILS:
                 self.window_detail = detail
             return refused
+        if s.window_tools and not s.target_app and not s.bound_window and cmd.verb in ("click", "double"):
+            self.window_acked = s.clock.now()
         if "turn_id" in item:
             self.window_acked = s.clock.now()
             self.window_receipt = (item["turn_id"], item["action_index"], frame.seq, item["cmd_id"])
@@ -1033,9 +1035,11 @@ WINDOW_DETAILS = {
     "element_identity_or_bounds_changed": "The original control moved or disappeared. Check its new label and position.",
 }
 WINDOW_HINTS = {
+    "window_screen_fallback": "The app may have opened but no window frame arrived. Inspect the new full screen. "
+                              "Use click X Y directly on a visible target. Check the active dialog and recipient first.",
     "open_ambiguous": "Multiple applications match. Use the full application label or ask which app to use.",
     "open_requires_app": "No active document matched. Open its application by name, never the file path. "
-                         "Check the foreground hint against the screenshot. Do not use desktop input.",
+                         "Check the foreground hint against the screenshot. Click directly only if the intended target is visible.",
     "field_not_empty": "Field already populated. Check if the goal is met and keep existing text unless replacement was requested.",
     "copy_unverified": "Copy could not be confirmed. Do not paste. Check selection and the source window.",
 
@@ -1165,6 +1169,9 @@ def task_mode(brain) -> str:
 
 
 class SessionBrain(Brain):
+    def window_bound(self) -> bool:
+        return bool(self.executor.s.bound_window)
+
     recording: Recording | None = None
     _recoveries = 0
     _refused_line = None  # the last action line, when the client refused it
@@ -1873,6 +1880,8 @@ class SessionBrain(Brain):
             if cmd.verb in MUTATING:
                 self._window_actions.append(action_key(cmd))
                 self._window_focus_failed |= error in ("editable_focus_missing", "ax_focus_failed")
+        if error and cmd.verb == "done" and self.cfg.window_chain:
+            self._window_review = True
         if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
             # A drawing the client could not show (over a password field, too
             # many on screen, drawing paused), or an inspect the client failed:
@@ -1955,7 +1964,7 @@ class SessionBrain(Brain):
                 self.feedback.append(WINDOW_HINTS[code])
                 if code == "input_unverified":
                     self.window_readback_only = True
-                if code in ("input_unverified", "ax_focus_failed", "editable_focus_missing", "completion_unverified",
+                if code in ("window_screen_fallback", "input_unverified", "ax_focus_failed", "editable_focus_missing", "completion_unverified",
                             "field_not_empty", "copy_unverified"):
                     newest = s.ring.newest()
                     after = newest.seq if newest else frame.seq

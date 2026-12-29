@@ -378,7 +378,7 @@ def test_refused_open_replans_without_replaying_batch(monkeypatch, tmp_path, mis
     async def run():
         s = await session(capabilities=["window.read.v1"])
         s.ring.push(Frame(b"", 128, 96, s.clock.now()))
-        model = FakeProvider(script=['click 115 20\npress escape', 'open "演示"', retry, 'done "ok"'])
+        model = FakeProvider(script=['press escape', 'open "演示"', retry, 'done "ok"'])
         brain = s.brain(model=model)
         brain.cfg.replan_check = False
         brain.cfg.max_turns = 4
@@ -878,7 +878,7 @@ def test_batch_judgment_uses_existing_turn_and_rejects_unverified_done(monkeypat
 
 
 @pytest.mark.parametrize("error", ["open_requires_app", "open_not_found", "open_ambiguous"])
-def test_document_miss_keeps_window_binding_required(monkeypatch, tmp_path, error):
+def test_document_miss_allows_visible_click_before_explicit_binding(monkeypatch, tmp_path, error):
     from freefall.providers.fake import FakeProvider
     from freefall.types import Frame
     monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
@@ -902,14 +902,17 @@ def test_document_miss_keeps_window_binding_required(monkeypatch, tmp_path, erro
             if len(sent) == 1:
                 return dict(ok=False, error=error)
             if len(sent) == 2:
-                await s.receive(table(key, 2))
+                s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+                return dict(ok=True)
+            if len(sent) == 3:
+                await s.receive(table(key, 3))
                 s.ring.push(Frame(b"", 128, 96, s.clock.now()))
                 return dict(ok=True, observed=dict(open="app", opened_app="org.demo"))
             return dict(ok=True)
 
         s.request = reply
         result = await brain.run("Review data.xlsx")
-        assert sent == ['open "data.xlsx"', 'open "Example Editor"', 'done "verified"'], (result, sent)
+        assert sent == ['open "data.xlsx"', 'click 25 30', 'open "Example Editor"', 'done "verified"'], (result, sent)
         assert "Example Editor" in model.calls[0]["messages"][-1].content
         reason = "Multiple applications match" if error == "open_ambiguous" else "No active document matched"
         assert reason in model.calls[1]["messages"][-1].content
@@ -932,7 +935,7 @@ def test_screen_observes_progress_without_window_receipts(monkeypatch, tmp_path,
         s.ring.push(Frame(image.getvalue(), 128, 96, s.clock.now()))
         plan = 'plan {"intent":"expand","expect":"panel opens","judge":"uncertain","evidence":"closed","target":"original"}\n'
         script = (['open "Unknown"'] if fallback else []) + [plan + 'click 50 20'] * 5 + [
-            plan + 'done "too early"', plan + 'click 80 30',
+            plan + 'done "too early"', plan.replace('uncertain', 'failed') + 'click 80 30',
             plan.replace('uncertain', 'success') + 'done "verified"']
         model = FakeProvider(script=script)
         brain = s.brain(model=model)
@@ -1105,5 +1108,92 @@ def test_focus_retry_observes_a_new_frame_before_typing(monkeypatch, tmp_path, d
         assert "AX cannot confirm editability" in model.calls[1]["messages"][-1].content
         assert "after_cmd" in sent[1] and "after_cmd" not in sent[3]
         assert sent[3]["frame_seq"] > sent[2]["frame_seq"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("gesture", ["click 94 69", "double 94 69"])
+def test_visible_picker_needs_no_open_or_ax_table(monkeypatch, tmp_path, gesture):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], confirmations=False)
+        def push():
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+        push()
+        plan = 'plan {"intent":"cancel","expect":"closed","judge":"initial","evidence":"picker","remaining":["close","verify"]}'
+        model = FakeProvider(script=[plan + "\n" + gesture + "\nclick 12 10", 'open "钉钉"', 'click 25 30'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 3
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item)
+            assert "turn_id" not in item and "after_cmd" not in item
+            if len(sent) == 2:
+                asyncio.get_running_loop().call_later(0.05, push)
+                return dict(ok=False, error="window_screen_fallback")
+            push()
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("把桌面上的 report.pdf 发送到钉钉工作群")
+        assert [x["line"] for x in sent] == [gesture, 'open "钉钉"', 'click 25 30'], (sent, result, brain.feedback)
+        assert sent[2]["frame_seq"] > sent[1]["frame_seq"] > sent[0]["frame_seq"]
+        assert "new full screen" in model.calls[2]["messages"][-1].content
+        assert s.bound_window is None
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("finish", ["review", "redundant", "omitted", "correct"])
+def test_visual_done_prevents_reapplying_format(monkeypatch, tmp_path, finish):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.example")
+        s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+
+        def plan(judge, **fields):
+            return "plan " + json.dumps(dict(intent="format", expect="font applied", judge=judge,
+                                             evidence="selection shows requested font", **fields)) + "\n"
+
+        script = [plan("initial", target="doc.docx", remaining="apply font; verify") + "click 20 30"]
+        if finish in ("review", "correct"):
+            script += [plan("uncertain", target="doc.docx") + 'done "check"',
+                       plan("initial", target="doc.docx") + "click 45 65"]
+        if finish == "correct":
+            script += [plan("failed", target="doc.docx").replace("selection shows requested font", "wrong font")
+                       + "click 80 50"]
+        if finish == "redundant":
+            script += [plan("success", remaining=[]) + 'click 75 80\ndone "verified"']
+        else:
+            script += [plan("success") + 'done "verified"']
+        brain = s.brain(model=FakeProvider(script=script))
+        brain.cfg.max_turns = len(script)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item["line"])
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Change the font in this document")
+        assert sent == ["click 20 30"] + (["click 80 50"] if finish == "correct" else []) + ['done "verified"'], (sent, result)
+        assert result.status == "done"
 
     asyncio.run(run())
