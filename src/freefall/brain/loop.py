@@ -2673,7 +2673,7 @@ class Brain:
         # Accessibility element tables from the client (elements.ElementStore);
         # None = no tables here, coordinates only.
         self.elements = elements
-        self.window_readback_only = False
+        self._uncertain_writes = {}
         self._window_review = False
         self._task_progress = TaskProgress()
         self._window_expectation = None
@@ -5381,6 +5381,11 @@ class Brain:
             "focus": focus,
             "request": request,
         }
+        # A focused search widget may require real key input. Run the full
+        # risk assessment up front instead of granting AX-only authority.
+        if (self.cfg.window_chain and v == "el_type" and a.get("element", {}).get("role") == "AXSearchField"
+                and not a["element"].get("value") and "\n" not in a["text"]):
+            plan["allow_fast"] = False
         if getattr(self.gate, "profile", None) == "floor":
             plan["stale"] = stale
         marks = getattr(self.gate, "floor_marks_stale", None)
@@ -7628,7 +7633,7 @@ class Brain:
             self._restore_gate(held, typed_state)
             await self._start_retry(cmd, frame)
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
-            again = await self.gate.assess(cmd, frame, context, allow_fast=False, **(plan or {}))
+            again = await self.gate.assess(cmd, frame, context, **{**(plan or {}), "allow_fast": False})
             verdict = await self._finalize(
                 cmd,
                 self._joined_act_verdict(
@@ -8484,9 +8489,15 @@ class Brain:
                 f"Zooms from the previous turn use pixel bounds (left, top, right, bottom). {zooms}."
             )
         cursor_px = self._cursor_px(frame)
+        uncertain = self._uncertain_writes.get(scope)
+        if uncertain:
+            self.feedback.append(
+                "A previous input is uncertain. Judge the latest screenshot: if search results or the desired "
+                "value are visible, continue from them. If the field looks empty, try a different visible "
+                "navigation route. Do not repeat the write, paste or submit it. Clicks and scrolling are available.")
         resume = None
         if pending and self.cfg.window_chain and scope == pending.scope:
-            if (not self._window_check and not self._window_review and not self.window_readback_only
+            if (not self._window_check and not self._window_review
                     and (self.cfg.window_tools != "dynamic" or self.window_bound()) and not self._window_recovery
                     and not self._frames_held_now() and self._shows_last_input(frame)
                     and not self._stopping() and 0 <= self.clock.now() - pending.before.t <= 10):
@@ -8560,6 +8571,7 @@ class Brain:
         screen_controls = planning and unbound and getattr(self, "_screen_controls", False)
         sequence = screen_controls and getattr(self, "_screen_sequence", False)
         linked_input = sequence and getattr(self, "_screen_input", False)
+        clipboard = sequence and getattr(self, "_screen_clipboard", False)
         centers = screen_buttons(frame) if sequence else {}
         current_object = planning and bool(re.search(
             r"当前|正在|这(?:个|份|张|页|篇|一)|此(?:页|文档|文件)|\b(?:current|this|currently)\b", self.task, re.I))
@@ -8612,6 +8624,13 @@ Do not repeat a successful selection. Check the new value before an explicit pre
 Never put secrets in plans or type into an unverified field. Use plain command lines without XML tags.
 Read existing progress first. Keep a correct prefix and continue from the first missing action.
 If coordinates repeatedly miss, switch to named controls, keyboard input or inspect instead of restarting.
+"""
+                    if clipboard:
+                        prompt += """
+For a requested transfer inside the same foreground window you can use press ctrl+c and press ctrl+v
+without open. When the correct range is selected, copy it directly without clicking the selection again.
+Check the copy receipt, navigate to the destination, verify it visually, then paste once and inspect
+the result. Do not reopen the app or press Escape between copy and paste.
 """
                     if linked_input:
                         prompt += """
@@ -8930,7 +8949,8 @@ wait 500. Do not plan, edit, or interact."""
                             continue
                         if not plan_meta:
                             plan_meta["judge"] = "success"
-                    if sequence and previous_action and not screen_follows(previous_action, p, linked_input):
+                    if sequence and previous_action and not screen_follows(
+                            previous_action, p, linked_input, clipboard):
                         done_queued = True
                         if p.verb in MUTATING:
                             pending_steps.append(p)
@@ -8969,10 +8989,12 @@ wait 500. Do not plan, edit, or interact."""
                         if visual_done:
                             self._window_review = True
                         p = Rejected("done", reason, p.index)
-                    elif self.window_readback_only and p.verb not in ("inspect", "wait", "say", "done"):
-                        p = Rejected(p.as_written, "Write unverified. Only inspect, wait, say or done are allowed.", p.index)
+                    elif uncertain and uncertain.blocks(p, frame, table):
+                        p = Rejected(p.as_written, "Unverified input: do not repeat or submit it. Inspect the latest "
+                                     "image and navigate to the destination using a different control.", p.index)
                     elif (prefer_window and p.verb in MUTATING and p.verb not in ("open", "double")
                           and not (screen_controls and p.raw.lower() == "press ctrl+a")
+                          and not (clipboard and p.raw.lower() in ("press ctrl+c", "press ctrl+v"))
                           and not (sequence and (p.verb == "type" or p.raw.lower() in ("press enter", "press return")))
                           and not (p.verb == "click" and p.args.get("button") == "left" and p.args.get("count") == 1)):
                         p = Rejected(p.as_written, bind_hint, p.index)
@@ -9282,10 +9304,10 @@ wait 500. Do not plan, edit, or interact."""
                 if not resume:
                     self._window_expectation = {k: plan[k] for k in ("intent", "expect") if k in plan} or None
             # A current, client-accepted window verdict outranks the generic
-            # pixel-delta heuristic. Keep stale frames and failed writes gated.
+            # pixel-delta heuristic. This never authorizes another edit.
             self._window_visual_done = bool(
                 self._done_summary and plan.get("judge") == "success" and not planned_keys
-                and not self.window_readback_only and self._seq_at_mutation is not None
+                and self._seq_at_mutation is not None
                 and frame.seq > self._seq_at_mutation)
             if (sequence or chain) and not check and not self._done_summary:
                 self._remember_window_write(acted_start, scope, frame)
@@ -11892,7 +11914,7 @@ wait 500. Do not plan, edit, or interact."""
         self._ad_skip_told = False  # AD_SKIP_LISTED was given in this run
         self._undo_send_told = False  # UNDO_SEND_NOTE was given in this run
         self._event_closed_by_key = False  # per run (_calendar_escape): a past task's key refuses no done
-        self.window_readback_only = False
+        self._uncertain_writes = {}
         self._window_review = False
         self._task_progress = TaskProgress()
         self._window_expectation = None

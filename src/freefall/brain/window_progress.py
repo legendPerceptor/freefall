@@ -89,6 +89,40 @@ def _stable_patch(old, new, row):
         return False
 
 
+class UnverifiedWrite:
+    """Protect the uncertain edit, while leaving independent navigation available."""
+
+    def __init__(self, cmd, seq):
+        self.seq = seq
+        self.editor = self.field(cmd)
+
+    @staticmethod
+    def field(cmd):
+        row = cmd.args.get("element")
+        if row and row.get("role") in ("AXTextArea", "AXTextField", "AXSearchField") and row.get("title"):
+            return row["role"], row["title"]
+        return None
+
+    def blocks(self, cmd, frame, table):
+        if cmd.verb == "press":
+            keys = set(cmd.args.get("keys", ()))
+            return bool(keys & {"enter", "return"}) or cmd.raw.lower() in (
+                "press ctrl+v", "press cmd+v", "press shift+insert")
+        if cmd.verb in ("type", "el_type"):
+            # Neither another spelling of the same command nor clicking
+            # the same field again proves the original write failed.
+            other = self.field(cmd)
+            return (not self.editor or not other or other == self.editor
+                    or frame.seq <= self.seq or not table or table.frame_seq != frame.seq
+                    or "\n" in cmd.args["text"] or "\r" in cmd.args["text"])
+        row = _target(cmd, table)
+        if not row and table and cmd.verb in ("click", "double"):
+            row = _leaf(table, cmd.args["x"], cmd.args["y"])
+        return bool(row and re.search(
+            r"^(发送|提交|确认支付|付款|下单)(?:$|按钮|订单|消息|表单|\s)|^(send|submit|pay|place order)\b",
+            (row.get("title") or "").strip(), re.I))
+
+
 class PendingPlan:
     """One-shot continuation. Never store text, frame-local IDs or executable model lines."""
 
@@ -155,8 +189,10 @@ def single_click(cmd):
     return cmd.verb == "click" and cmd.args.get("count") == 1 and cmd.args.get("button") == "left"
 
 
-def screen_follows(previous, cmd, linked_input=False):
+def screen_follows(previous, cmd, linked_input=False, clipboard=False):
     """Only clients that recheck focus can type against a click receipt."""
+    if clipboard and cmd.raw.lower() in ("press ctrl+c", "press ctrl+v"):
+        return single_click(previous) or previous.raw.lower() == "press ctrl+a"
     if linked_input and cmd.verb == "type" and not any(ord(c) < 32 for c in cmd.args["text"]):
         return single_click(previous) or previous.raw.lower() == "press ctrl+a"
     if single_click(previous):
@@ -398,7 +434,7 @@ class TaskProgress:
             if copy:
                 if not ok:
                     self.transfer = "copy_failed"
-                elif result.via == "window-press":
+                elif result.via in ("window-press", "screen-clipboard") and not result.unconfirmed:
                     self.transfer = "copy_confirmed"
                 else:
                     self.transfer = "copy_sent"

@@ -18,7 +18,7 @@ from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
 from ..act.executor import Executor, ExecResult, take_copied_text
 from ..brain import loop as loop_mod
-from ..brain.window_progress import WindowProgress, action_key
+from ..brain.window_progress import UnverifiedWrite, WindowProgress, action_key
 from ..brain.loop import (
     NO_ACKNOWLEDGEMENT,
     QUESTION_TASK,
@@ -485,7 +485,8 @@ class WireSink(Executor):
             mode=mode,
         )
         sequence = ("screen.sequence.v1" in s.capabilities and
-                    (cmd.verb in ("click", "type") or cmd.raw.lower() in ("press ctrl+a", "press enter", "press return")))
+                    (cmd.verb in ("click", "type") or cmd.raw.lower() in ("press ctrl+a", "press enter", "press return")
+                     or ("screen.clipboard.v1" in s.capabilities and cmd.raw.lower() in ("press ctrl+c", "press ctrl+v"))))
         if self.window_step and mode == "drive" and (s.target_app or s.bound_window or sequence):
             turn, index, expected_id = self.window_step
             previous, self.window_receipt = self.window_receipt, None
@@ -1027,9 +1028,10 @@ WINDOW_DETAILS = {
     "write_ack_missing": "Write acknowledgement missing. Only inspect the result. Do not submit.",
     "readback_mismatch": "The readback did not match. Do not repeat the write.",
     "clipboard_unchanged": "Clipboard unchanged. Check the selection before copying again.",
-    "clipboard_owner_pending": "Clipboard owner unavailable. Do not paste.",
+    "clipboard_owner_pending": "Clipboard source did not stabilize. Do not paste.",
+    "clipboard_window_changed": "No current copy in this foreground window. Verify the source and destination.",
     "clipboard_owner_mismatch": "Clipboard ownership is unconfirmed. Do not paste.",
-    "clipboard_version_changed": "Clipboard changed more than once. Do not paste.",
+    "clipboard_version_changed": "Clipboard changed since copying. Do not paste.",
     "missing_plan_frame": "No matching decision image. Read the current frame.",
     "window_not_focused": "The window is not focused. Verify the active window.",
     "frame_before_action": "That frame predates the last action. Check its result first.",
@@ -1047,6 +1049,7 @@ WINDOW_HINTS = {
     "open_requires_app": "No active document matched. Open its application by name, never the file path. "
                          "Check the foreground hint against the screenshot. Click directly only if the intended target is visible.",
     "field_not_empty": "Field already populated. Check if the goal is met and keep existing text unless replacement was requested.",
+    "paste_unverified": "Paste not confirmed. Check the visible destination. Never paste again to verify.",
     "copy_unverified": "Copy could not be confirmed. Do not paste. Check selection and the source window.",
 
     "completion_unverified": "Completion not verified. Inspect the latest window. A previous draft or message "
@@ -1054,7 +1057,7 @@ WINDOW_HINTS = {
     "unsupported_window_command": "Unsupported window command. Choose a supported control or menu instead.",
     "editable_focus_missing": "AX did not confirm the intended editor. Check the new screenshot before deciding whether to click again.",
     "ax_focus_failed": "Focus could not be confirmed. Check the current field before any typing.",
-    "input_unverified": "The write may have happened. Read back the result. Do not write or submit again.",
+    "input_unverified": "Check the latest screenshot. Continue by navigation if needed. Do not repeat or submit the uncertain input.",
 }
 WINDOW_LEGACY = {
     "bad_command: unsupported window command": "unsupported_window_command",
@@ -1900,7 +1903,7 @@ class SessionBrain(Brain):
                     kind = cmd.verb
                     if cmd.verb == "click":
                         kind = f"click {cmd.args['x']} {cmd.args['y']}"
-                    elif cmd.verb == "press" and cmd.raw.lower() in ("press ctrl+a", "press enter"):
+                    elif cmd.verb == "press" and cmd.raw.lower() in ("press ctrl+a", "press enter", "press ctrl+c", "press ctrl+v"):
                         kind = cmd.raw.lower()
                     self._screen_results.append(kind + (" (failed)" if error else " (sent)"))
                 self._window_focus_failed |= error in ("editable_focus_missing", "ax_focus_failed")
@@ -1987,9 +1990,15 @@ class SessionBrain(Brain):
                 self._recoveries += 1
                 self.feedback.append(WINDOW_HINTS[code])
                 if code == "input_unverified":
-                    self.window_readback_only = True
+                    scope = getattr(self, "_window_scope", None)
+                    self._uncertain_writes[scope] = UnverifiedWrite(cmd, frame.seq)
+                    self._pending_plan = None
+                    self._window_check = ""
+                    self._window_review = False
+                    self.table = None
+                    self.extra_images = []
                 if code in ("window_screen_fallback", "input_unverified", "ax_focus_failed", "editable_focus_missing", "completion_unverified",
-                            "field_not_empty", "copy_unverified"):
+                            "field_not_empty", "copy_unverified", "paste_unverified"):
                     newest = s.ring.newest()
                     after = newest.seq if newest else frame.seq
                     if not await s.ring.wait_for(lambda f: f.seq > after, 5):
@@ -2058,6 +2067,11 @@ class SessionBrain(Brain):
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
+            if cmd.verb in ("type", "el_type") and self.acted:
+                last, outcome = self.acted[-1]
+                if (last.raw == cmd.raw and outcome.posted_t is not None and not outcome.error
+                        and not outcome.unconfirmed and not outcome.unverified):
+                    self._uncertain_writes.pop(getattr(self, "_window_scope", None), None)
             if self._turn_no >= 1:
                 self._ended_unrefused()
                 self._ran_turn_no = self._turn_no  # starts the count over once its turn ends unrefused
@@ -2432,6 +2446,7 @@ class SessionBrain(Brain):
             self._screen_controls = "screen.controls.v1" in sink.s.capabilities
             self._screen_sequence = "screen.sequence.v1" in sink.s.capabilities
             self._screen_input = "screen.input.v1" in sink.s.capabilities
+            self._screen_clipboard = "screen.clipboard.v1" in sink.s.capabilities
             self._screen_results = []
             candidate = sink.s.state.get("window_candidate")
             self._window_candidate = candidate if isinstance(candidate, str) and candidate.isprintable() else ""

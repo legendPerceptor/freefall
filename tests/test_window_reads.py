@@ -513,7 +513,7 @@ def test_unverified_write_never_replays_or_submits(monkeypatch, tmp_path):
 
         s.request = reply
         await b.run("输入abc")
-        assert b.window_readback_only
+        assert b._uncertain_writes
         assert len(model.calls) >= 3
         assert [line for line in sent if not line.startswith("say")] == ['type "abc"']
 
@@ -1729,3 +1729,123 @@ def test_pending_plan_requires_same_scope_fresh_observation_and_safe_action():
     assert plan.advance(new).target is None
     row["title"] = "Send"
     assert PendingPlan("a", old, before, prefix, [click]).resolve("a", new, after) is None
+
+
+@pytest.mark.parametrize("next_step", ["press #2", "click 67 25", "scroll 60 40 0 150"])
+def test_uncertain_search_input_can_navigate_on_fresh_frame(monkeypatch, tmp_path, next_step):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], confirmations=False)
+        s.bound_window = "panel"
+
+        async def push(seq):
+            data = json.loads(table("panel", seq))
+            data["data"]["elements"] = [
+                dict(n=1, title="Search", role="AXSearchField", x=1, y=4, w=38, h=18),
+                dict(n=2, title="Updates", role="AXButton", x=47, y=15, w=40, h=20)]
+            await s.receive(json.dumps(data))
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+
+        await push(1)
+        model = FakeProvider(script=['type #1 "updates"\npress enter', next_step, 'done "checked"'])
+        brain = s.brain(model=model)
+        brain.cfg.verify_done = brain.cfg.replan_check = False
+        brain.cfg.max_turns = 3
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            item, = data["cmds"]
+            sent.append(item)
+            if len(sent) == 1:
+                asyncio.get_running_loop().call_later(0.04, lambda: asyncio.create_task(push(2)))
+                return dict(ok=False, error="input_unverified", observed=dict(error_detail="readback_mismatch"))
+            await push(len(sent) + 1)
+            return dict(ok=True)
+
+        s.request = reply
+        await brain.run("Search for updates and check the setting")
+        assert [item["line"] for item in sent] == ['type #1 "updates"', next_step, 'done "checked"']
+        assert not sent[0].get("ax_only")
+        assert sent[1]["frame_seq"] > sent[0]["frame_seq"] and "after_cmd" not in sent[1]
+        assert "latest screenshot" in model.calls[1]["messages"][-1].content
+    asyncio.run(run())
+
+
+def test_uncertain_input_blocks_duplicate_and_submit_but_not_a_different_editor():
+    from freefall.brain.window_progress import UnverifiedWrite
+    from freefall.elements import ElementTable
+    from freefall.types import Frame
+    frame = Frame(b"", 128, 96, 2, seq=2)
+    rows = {1: dict(role="AXSearchField", title="Search", x=0, y=0, w=40, h=20),
+            2: dict(role="AXButton", title="Submit", x=50, y=0, w=40, h=20),
+            3: dict(role="AXTextField", title="Name", x=0, y=50, w=40, h=20)}
+    current = ElementTable("t2", 2, 128, 96, rows)
+    cmds = LineParser(width=128, height=96, elements=current).feed(
+        'type #1 "abc"\ntype "abc"\npress enter\npress ctrl+v\npress #2\nclick 60 10\ntype #3 "abc"\n')
+    guard = UnverifiedWrite(cmds[0], 1)
+    assert all(guard.blocks(cmd, frame, current) for cmd in cmds[:-1])
+    assert not guard.blocks(cmds[-1], frame, current)
+    assert "abc" not in repr(vars(guard))
+
+
+@pytest.mark.parametrize("case", ["standalone", "linked", "legacy", "changed"])
+def test_unbound_clipboard_requires_capability_and_preserves_selection(monkeypatch, tmp_path, case):
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        caps = ["window.read.v1", "window.chain.v1", "screen.controls.v1", "screen.sequence.v1"]
+        if case != "legacy":
+            caps.append("screen.clipboard.v1")
+        s = await session(capabilities=caps)
+        async def push():
+            await s.receive(json.dumps(dict(type="client.state", data=dict(frontmost_app="org.demo"))))
+            s.ring.push(Frame(b"", 128, 96, s.clock.now()))
+
+        await push()
+        script = ['press ctrl+c', 'click 80 40', 'click 75 50\npress ctrl+v']
+        if case == "linked":
+            script[0] = 'click 40 20\npress ctrl+a\npress ctrl+c'
+        elif case == "legacy":
+            script = script[:1]
+        model = FakeProvider(script=script + ['done "checked"'])
+        brain = s.brain(model=model)
+        brain.cfg.verify_done = brain.cfg.replan_check = False
+        brain.cfg.max_turns = len(script) + 1
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item)
+            asyncio.get_running_loop().call_later(0.04, lambda: asyncio.create_task(push()))
+            if case == "changed" and item["line"] == "press ctrl+v":
+                return dict(ok=False, error="paste_unverified", observed=dict(error_detail="clipboard_version_changed"))
+            await push()
+            return dict(ok=True, observed=dict(via="screen-clipboard" if item["line"].startswith("press ctrl+") else "screen-click"))
+
+        s.request = reply
+        await brain.run("Copy the current selection into another sheet in the same window")
+        lines = [item["line"] for item in sent]
+        if case == "legacy":
+            assert "press ctrl+c" not in lines
+            return
+        assert lines[:-1] == "\n".join(script).splitlines(), lines
+        assert lines[-1] == 'done "checked"'
+        copy = lines.index("press ctrl+c")
+        assert sent[copy]["action_index"] == copy + 1
+        if case == "linked":
+            assert sent[copy]["after_cmd"] == sent[copy - 1]["cmd_id"]
+        assert sent[-2]["after_cmd"] == sent[-3]["cmd_id"]
+        contexts = [c["messages"][-1].content for c in model.calls]
+        assert "copy_confirmed" in contexts[1]
+        assert ("paste_unconfirmed" if case == "changed" else "paste_sent") in contexts[-1]
+
+    asyncio.run(run())
