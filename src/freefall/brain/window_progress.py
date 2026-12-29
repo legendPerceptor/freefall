@@ -363,7 +363,11 @@ class WindowProgress:
             candidates = [old for old in history if old[1] == tuple(prefix)]
             if len(candidates) >= threshold:
                 state = layout_key(table), tuple(prefix), thumbnail(frame.jpeg)
-                if sum(same(old, state) for old in candidates) >= threshold:
+                # A background control can consume the first click dismissing a menu.
+                # Do not count that against a click on the now exposed control.
+                pointer = history is self.history and len(prefix) == 1 and prefix[0][0] in ("click", "el_press")
+                if sum(same(old, state) and not (pointer and _panel_change(old[2], state[2]))
+                       for old in candidates) >= threshold:
                     return True
         return False
 
@@ -546,10 +550,112 @@ CONFLICT_GUIDE = (
 )
 
 
+def _panel_change(a, b):
+    """A compact region on the 48x32 grid can disappear in a global mean."""
+    if not a or not b or a == b:
+        return None
+    cells = [i for i, (x, y) in enumerate(zip(a, b)) if abs(x - y) >= 12]
+    if not 6 <= len(cells) <= 384:
+        return None
+    xs, ys = [i % 48 for i in cells], [i // 48 for i in cells]
+    left, top, right, bottom = min(xs), min(ys), max(xs) + 1, max(ys) + 1
+    w, h = right - left, bottom - top
+    if w >= 3 and h >= 2 and w * h <= min(480, 5 * len(cells)):
+        return left, top, right, bottom
+
+
+def _near_panel(point, rect, size, margin):
+    if not rect or not point:
+        return False
+    x, y = point[0] * 48 / size[0], point[1] * 32 / size[1]
+    left, top, right, bottom = rect
+    return left - margin <= x < right + margin and top - margin <= y < bottom + margin
+
+
+def _same_view(a, b):
+    return same(((), (), a), ((), (), b)) and not _panel_change(a, b)
+
+
+class NavigationReview:
+    """Explain recent visual transitions. Never dispatch or reuse a previous element id."""
+
+    def __init__(self):
+        self.steps = deque(maxlen=2)
+        self.scope = None
+
+    def remember(self, scope, frame, table, results):
+        actions = [(c, r) for c, r in results if c.verb not in ("inspect", "wait", "note", "say")]
+        if not actions:
+            return
+        if len(actions) != 1 or not scope:
+            self.steps.clear()
+            return
+        cmd, result = actions[0]
+        point = edit_point(cmd) if single_click(cmd) or cmd.verb == "el_press" else None
+        if (result.error or result.unconfirmed or result.unverified or result.posted_t is None
+                or (not point and cmd.raw.lower() != "press escape")):
+            self.steps.clear()
+            return
+        key = scope, frame.width, frame.height
+        if self.scope != key:
+            self.steps.clear()
+        self.scope = key
+        target = _target(cmd, table)
+        self.steps.append((frame.seq, frame.t, thumbnail(frame.jpeg), point, _identity(target) if target else None))
+
+    def feedback(self, scope, frame, table):
+        size = frame.width, frame.height
+        if not self.steps:
+            return
+        if (self.scope != (scope, *size) or min(size) <= 0 or
+                not 0 <= frame.t - self.steps[0][1] <= 45):
+            self.steps.clear()
+            return
+        seq, _, before, point, target = self.steps[-1]
+        if frame.seq <= seq or not before:
+            return
+        now = thumbnail(frame.jpeg)
+        if not now:
+            return
+        if _same_view(before, now):
+            if point is None:
+                return ("escape_unchanged", "Escape was sent but the view looks unchanged. Check whether the "
+                        "panel is still open. Do not repeat Escape. Inspect the toolbar for a safe close control, "
+                        "the panel toggle or another visible navigation target. Never click through a dialog.")
+            return
+        rect = _panel_change(before, now)
+        returned = len(self.steps) >= 2 and _same_view(self.steps[-2][2], now)
+        if returned:
+            opener = self.steps[-2][3]
+            if _near_panel(opener, rect, size, 2) and not _near_panel(point, rect, size, 0):
+                match = [n for n, row in table.elements.items() if _identity(row) == target] if table and target else []
+                label = f" (current #{match[0]})" if len(match) == 1 else ""
+                last = f"Click at {point}{label}" if point else "Escape"
+                return ("dismissed", f"View A → B → A. Click at {opener} may have opened a popup. {last} "
+                        "appears to have only closed it. Do not reopen the same list. Check the current screen. "
+                        "If navigation is still needed, select the intended underlying navigation control now. "
+                        "Never repeat a submission or edit based on this hint.")
+        if _near_panel(point, rect, size, 2):
+            left, top, right, bottom = rect
+            box = (left * size[0] // 48, top * size[1] // 32, right * size[0] // 48, bottom * size[1] // 32)
+            cycle = f"View A → B → A after {self.steps[-2][3] or 'Escape'} then {point}. " if returned else ""
+            return ("popup", cycle +
+                    f"Click at {point} changed a small region {box} (left, top, right, bottom). "
+                    "Check for a popup. AX controls behind it may only dismiss it. If the desired item is absent "
+                    "from an open menu, use press escape first, then locate the underlying control on a fresh "
+                    "screen. Do not toggle the same menu again.")
+        if returned:
+            first = self.steps[-2][3]
+            return ("cycle", f"View A → B → A after {first or 'Escape'} then {point or 'Escape'}. "
+                    "Check which action undid the transition. Avoid repeating that pair. "
+                    "Verify the goal or take a different visible route.")
+
+
 class ActionReview:
     """Bounded, task-local evidence. Never replay actions from old frames."""
 
     def __init__(self, task):
+        self.navigation = NavigationReview()
         self.outgoing = bool(re.search(r"发送|发给|发到|提交|上传|分享|投递|\b(send|submit|upload|share)\b", task, re.I))
         self.dialog = deque(maxlen=2)
         # The last few source views cover e.g. a conversation, a menu and
@@ -591,6 +697,7 @@ class ActionReview:
         return self.drag_retry is not None and self.misses == 1
 
     def remember(self, owner, temporary, scope, frame, table, results):
+        self.navigation.remember(scope, frame, table, results)
         solo = len(results) == 1
         for cmd, result in results:
             if result.error or result.unconfirmed or result.unverified or result.posted_t is None:

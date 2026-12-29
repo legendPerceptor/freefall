@@ -2208,3 +2208,154 @@ def test_submission_baseline_survives_menu_and_late_foreground_report():
     assert not review.unchanged(Frame(b"original", 128, 96, 100, seq=6))
     assert not review.review_due("other", False, after)
     assert review.baseline(after) is None
+
+
+def _navigation_frame(seq, panel=False, shade=235):
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from freefall.types import Frame
+
+    im = Image.new("L", (480, 320), shade)
+    if panel:
+        ImageDraw.Draw(im).rectangle((300, 85, 375, 115), fill=180)
+    out = BytesIO()
+    im.save(out, "JPEG")
+    return Frame(out.getvalue(), 480, 320, seq, seq=seq)
+
+
+def test_small_popup_dismissal_uses_current_target_and_preserves_repeat_guard():
+    from freefall.act.executor import ExecResult
+    from freefall.brain.window_progress import ActionReview, WindowProgress, action_key
+    from freefall.commands import parse_line
+    from freefall.elements import ElementTable
+
+    review = ActionReview("Navigate to advanced preferences")
+    a, b, back = _navigation_frame(1), _navigation_frame(2, True), _navigation_frame(3)
+    row = dict(x=120, y=90, w=140, h=20, title="Advanced", role="AXButton")
+    old = ElementTable("old", 2, 480, 320, {2: row})
+    new = ElementTable("new", 3, 480, 320, {9: row})
+    click = parse_line("click 340 76")
+    target = Command("el_press", {"element": row}, "press #2")
+    review.remember("app", False, "panel", a, None, [(click, ExecResult(click, posted_t=1))])
+    nav = review.navigation
+    assert not nav.feedback("panel", a, None)
+    event, hint = nav.feedback("panel", b, old)
+    assert event == "popup" and "press escape" in hint
+    review.remember("app", False, "panel", b, old, [(target, ExecResult(target, posted_t=2))])
+    event, hint = nav.feedback("panel", back, new)
+    assert event == "dismissed" and "current #9" in hint and "#2" not in hint
+    assert "current #" not in nav.feedback("panel", back, None)[1]
+    assert not nav.feedback("other", back, new)
+    assert not nav.feedback("panel", back, new)
+
+    progress = WindowProgress()
+    keys = [action_key(target)]
+    for _ in range(4):
+        progress.record("panel", b, old, keys, False)
+    assert progress.blocked("panel", b, old, keys)
+    assert not progress.blocked("panel", back, new, keys)
+
+
+def test_navigation_cycle_and_invalid_evidence():
+    from freefall.act.executor import ExecResult
+    from freefall.brain.window_progress import NavigationReview
+    from freefall.commands import parse_line
+
+    nav = NavigationReview()
+    a, b, back = _navigation_frame(1), _navigation_frame(2, shade=70), _navigation_frame(3)
+    first, second = parse_line("click 48 50"), parse_line("click 150 200")
+    one, two = (first, ExecResult(first, posted_t=1)), (second, ExecResult(second, posted_t=2))
+    nav.remember("panel", a, None, [one])
+    assert not nav.feedback("panel", b, None)
+    nav.remember("panel", b, None, [two])
+    assert nav.feedback("panel", back, None)[0] == "cycle"
+    assert not nav.feedback("panel", _navigation_frame(60), None)
+    for batch in ([one, two], [(first, ExecResult(first, error="stale_target"))]):
+        nav.remember("panel", a, None, batch)
+        assert not nav.feedback("panel", _navigation_frame(2, True), None)
+
+
+def test_navigation_feedback_reaches_planner_without_replaying_click(monkeypatch, tmp_path):
+    from freefall.providers.fake import FakeProvider
+
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.example")
+        sent = []
+
+        def push(panel):
+            frame = _navigation_frame(len(sent) + 1, panel)
+            frame.t = s.clock.now()
+            s.ring.push(frame)
+
+        push(False)
+        script = ["click 340 76", "click 190 100", "click 190 100", 'done "Verified"']
+        model = FakeProvider(script=script)
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 4
+        brain._settle = AsyncMock(return_value=False)
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item["line"])
+            push(len(sent) == 1)
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Open the advanced settings panel")
+        assert result.status == "done" and sent == script
+        assert "AX controls behind it" in model.calls[1]["messages"][-1].content
+        assert "only closed it" in model.calls[2]["messages"][-1].content
+
+    asyncio.run(run())
+
+
+def test_blocked_escape_preserves_visual_inspection_without_sending_suffix(monkeypatch, tmp_path):
+    from freefall.providers.fake import FakeProvider
+
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], target_app="org.example")
+        sent = []
+
+        def push():
+            frame = _navigation_frame(len(sent) + 1, True)
+            frame.t = s.clock.now()
+            s.ring.push(frame)
+
+        push()
+        model = FakeProvider(script=["press escape"] * 4 + [
+            "press escape\nclick 120 160\ninspect 100 140 180 50", "click 88 110", 'done "Verified"'])
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 7
+
+        async def settle(*args, **kwargs):
+            push()
+            return False
+
+        brain._settle = settle
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item["line"])
+            push()
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Find an alternative route")
+        assert result.status == "done", (result.error, sent)
+        assert sent == ["press escape"] * 4 + ["click 88 110", 'done "Verified"']
+        assert "Escape was sent" in model.calls[1]["messages"][-1].content
+        context = model.calls[5]["messages"][-1].content
+        assert "Escape withheld" in context and "click 120 160" in context
+        assert "Zooms from the previous turn" in context, context
+
+    asyncio.run(run())
