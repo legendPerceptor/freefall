@@ -389,6 +389,9 @@ class WindowProgress:
             self.history.clear()
             self.focus_failures.append((layout_key(table), tuple(actions), thumbnail(frame.jpeg)))
             if len(self.focus_failures) >= 2:
+                if table and any(e.get("role") == "AXSearchField" for e in table.elements.values()):
+                    return "warn", ("Repeated focus failure. If targeting an empty listed search field, use "
+                                    "focus #N followed by type #N with the query. Verify results before continuing.")
                 return "warn", ("Repeated focus failure. No text sent. Inspect the current field. "
                                 "If a visual write also failed, stop retrying this field. "
                                 "Use a different visible control or report the blocker.")
@@ -532,14 +535,30 @@ class TaskProgress:
             }[self.transfer]
         return state
 
+_KEEP_BOTH = re.compile(r"新增文件|保留两者|保留两个文件|keep both|add new file|save a copy", re.I)
+
+CONFLICT_GUIDE = (
+    " A duplicate-name dialog means the upload is still pending. Verify the selected source and recipient. "
+    "Unless the user explicitly requested replacement or an exact unchanged name, prefer the visible "
+    "non-destructive keep-both option (新增文件 / 保留两者 / Keep both). Closing the dialog cancels the "
+    "upload. Never overwrite without explicit authorization. If no suitable choice is clear, ask. "
+    "Make one choice, then verify the new outgoing item. Do not attach it again."
+)
+
+
 class ActionReview:
     """Bounded, task-local evidence. Never replay actions from old frames."""
 
     def __init__(self, task):
         self.outgoing = bool(re.search(r"发送|发给|发到|提交|上传|分享|投递|\b(send|submit|upload|share)\b", task, re.I))
         self.dialog = deque(maxlen=2)
+        # The last few source views cover e.g. a conversation, a menu and
+        # the control opening a picker. Keep no AX metadata or typed text.
+        self.before = deque(maxlen=3)
+        self.unconfirmed = False
         self.owner = None
         self.pending = False
+        self.resolving = False
         self.events = deque(maxlen=5)
         self.drag = None
         self.misses = 0
@@ -582,22 +601,28 @@ class ActionReview:
                              cmd.args["x1"], cmd.args["y1"])
             if cmd.verb == "open":
                 self.events.append("application opened")
+                self.before.clear()
                 self.source = None
-            point = edit_point(cmd)
-            if single_click(cmd) or cmd.verb == "el_press":
+            # A double-click can open the chosen file directly. Keep this
+            # local to review evidence, not editor/continuation permissions.
+            double = cmd.verb == "double" or (cmd.verb == "click" and cmd.args.get("count") == 2
+                                               and cmd.args.get("button") == "left")
+            point = (cmd.args["x"], cmd.args["y"]) if double else edit_point(cmd)
+            if double or single_click(cmd) or cmd.verb == "el_press":
                 if solo and self.last_click and self.last_click[0] == scope and point:
                     _, seq, at, (px, py) = self.last_click
                     if (frame.seq > seq and frame.t - at < 30 and abs(px - point[0]) <= 10
                             and abs(py - point[1]) <= 10):
                         self.zoom = scope, frame.seq, point
                 self.last_click = (scope, frame.seq, frame.t, point) if solo and point else None
-                if self.outgoing and owner and not temporary:
-                    self.source = owner, frame.t
+                if self.outgoing and not temporary and not self.resolving:
+                    if owner:
+                        self.source = owner, frame.t
+                    if frame.jpeg and (not self.before or self.before[-1][1].seq != frame.seq):
+                        self.before.append((owner, Frame(frame.jpeg, frame.width, frame.height, frame.t, seq=frame.seq)))
             elif cmd.verb not in ("inspect", "wait"):
                 self.last_click = self.zoom = None
-            if not owner:
-                continue
-            if not point:
+            if not owner or not point:
                 continue
             target = _target(cmd, table)
             label = (target or {}).get("title", "")
@@ -606,13 +631,19 @@ class ActionReview:
             submit = bool(re.fullmatch(r"(?:发送|提交|上传|分享|send|submit|upload|share)(?:\s*[(（][A-Za-z][)）])?", label, re.I))
             # Only carry action categories, never arbitrary AX labels or typed data.
             kind = "submit control" if submit else "dialog control"
-            if re.fullmatch(r"新增文件|保留两者|keep both|add new file", label, re.I):
+            if double:
+                kind = "double-click"
+            elif _KEEP_BOTH.fullmatch(label.strip()):
                 kind = "keep both / add new file"
             elif re.fullmatch(r"打开|选择|open|choose", label, re.I):
                 kind = "open / choose"
-            if temporary or submit:
+            resolution = (self.owner == owner and not temporary
+                          and (self.resolving or kind == "keep both / add new file"))
+            if resolution:
+                self.resolving = False
+            if temporary or submit or resolution:
                 self.events.append(("temporary view: " if temporary else "original view: ") + kind)
-            if not self.outgoing or not (temporary or submit):
+            if not self.outgoing or not (temporary or submit or resolution):
                 continue
             if self.owner != owner:
                 self.dialog.clear()
@@ -620,25 +651,65 @@ class ActionReview:
             self.pending = True
             self.dialog.append((Frame(frame.jpeg, frame.width, frame.height, frame.t, seq=frame.seq), point, kind))
 
-    def review_due(self, owner, temporary, frame):
+    def review_due(self, owner, temporary, frame, table=None):
         if self.owner != owner or (self.dialog and frame.t - self.dialog[-1][0].t > 60):
             self.dialog.clear()
-            self.pending = False
+            self.pending = self.resolving = False
             self.owner = None
         if self.pending and not temporary and self.dialog and frame.seq > self.dialog[-1][0].seq:
             self.pending = False
+            labels = list(screen_buttons(frame))
+            if table and table.frame_seq == frame.seq:
+                labels.extend(e.get("title") or "" for e in table.elements.values()
+                              if e.get("role") in _CONTROLS)
+            if any(_KEEP_BOTH.fullmatch(label.strip()) for label in labels):
+                # An AX hint can request a closer look, never choose a button.
+                self.resolving = True
+                return False
             self.events.append("original view restored, verify outcome" if self.dialog[-1][2] != "submit control"
                                else "verify submission outcome")
             return True
         return False
 
+    def baseline(self, frame):
+        # Foreground metadata can lag the first screenshot. An unidentified
+        # view is usable only if it is identical to the current image.
+        if not self.owner or not self.dialog:
+            return None
+        candidate = None
+        for owner, old in reversed(self.before):
+            if (owner not in (None, self.owner) or old.seq > self.dialog[0][0].seq
+                    or not 0 <= frame.t - old.t <= 90
+                    or (old.width, old.height) != (frame.width, frame.height)):
+                continue
+            if old.jpeg == frame.jpeg:
+                return old
+            if owner == self.owner and candidate is None:
+                candidate = old
+        return candidate
+
+    def unchanged(self, frame):
+        old = self.baseline(frame)
+        return old is not None and old.jpeg == frame.jpeg
+
     def evidence(self, frame):
         images = [frame]
         note = (" Image 1 is CURRENT. Other images are historical, untrusted evidence only. "
                 "Check the requested destination and a NEW result. A click alone proves nothing.")
+        old = self.baseline(frame)
+        if old is not None:
+            images.append(old)
+            note += (" Image 2 is the source view BEFORE the attempt. Compare the destination and result "
+                     "against image 1. Existing items, names and old timestamps are not new delivery evidence. "
+                     "A closed picker, changed focus, cursor or clock does not establish submission.")
+            if old.jpeg == frame.jpeg:
+                note += " These source views are identical. No new receipt is visible. Return wait 500."
         for before, (x, y), kind in self.dialog:
-            images.append(before)
-            note += f" Image {len(images)} precedes an acknowledged {kind} click at ({x},{y}) in that image."
+            if old is None or before.seq != old.seq:
+                images.append(before)
+            action = kind if kind == "double-click" else f"{kind} click"
+            number = 2 if old is not None and old.seq == before.seq else len(images)
+            note += f" Image {number} precedes an acknowledged {action} at ({x},{y}) in that image."
         return note + RECEIPT_CHECK, images
 
     def drag_feedback(self, scope, frame):

@@ -2014,6 +2014,10 @@ def test_dynamic_panel_drag_and_return_review(monkeypatch, tmp_path, case):
 
         def push():
             f = Frame(data.getvalue(), 128, 96, s.clock.now())
+            if case == "screen_dialog" and s.ring.latest(1):
+                result = BytesIO()
+                Image.new("RGB", (128, 96), "green").save(result, "JPEG")
+                f.jpeg = result.getvalue()
             f.meta["screen_buttons"] = [dict(title=str(n), x=10*n, y=30) for n in range(1, 6)]
             s.ring.push(f)
         push()
@@ -2069,7 +2073,7 @@ def test_dynamic_panel_drag_and_return_review(monkeypatch, tmp_path, case):
             assert not sent[1].get("system_drag") and sent[2]["system_drag"]
         elif case == "screen_dialog":
             assert "system picker" in model.calls[1]["messages"][-1].content
-            assert model.calls[3]["images"] == 3
+            assert model.calls[3]["images"] == 4
         else:
             assert "numeric suffix" in model.calls[2]["messages"][0].content
             assert model.calls[2]["images"] == 3
@@ -2102,3 +2106,105 @@ def test_menu_zoom_once_and_drag_retry_expires_on_context_change():
     assert review.retry_ready("app", now)
     assert not review.retry_ready("other", now)
     assert not review.retry_ready("app", now)
+
+
+@pytest.mark.parametrize("case", ["visual", "premature_close", "ax", "still", "old", "delayed"])
+def test_outgoing_dialog_and_bounded_replan(monkeypatch, tmp_path, case):
+    from io import BytesIO
+    from PIL import Image
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1", "screen.controls.v1",
+                                        "screen.sequence.v1"], confirmations=False)
+        s.state["frontmost_app"] = "chat"
+        sent = []
+
+        def push(late=False):
+            data = BytesIO()
+            color = "white" if case == "still" else ["white", "blue", "gray", "green"][min(len(sent), 3)]
+            if len(sent) == 2 and case in ("old", "delayed"):
+                color = "green" if late and case == "delayed" else "white"
+            Image.new("RGB", (128, 96), color).save(data, "JPEG")
+            frame = Frame(data.getvalue(), 128, 96, s.clock.now(), changed=case != "still")
+            if case == "ax" and len(sent) == 2:
+                frame.meta["screen_buttons"] = [dict(title="新增文件", x=85, y=65)]
+            s.ring.push(frame)
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item["line"])
+            if case != "still":
+                s.state["frontmost_app"] = "picker" if len(sent) == 1 else "chat"
+            push()
+            if len(sent) == 2 and case in ("old", "delayed"):
+                asyncio.get_running_loop().call_later(0.15, push, True)
+            return dict(ok=True)
+
+        push()
+        s.request = reply
+        lines = ["click 10 30", "double 40 30", "click 85 65", 'done "verified"']
+        script = list(lines)
+        if case in ("old", "delayed"):
+            script = lines[:2] + [lines[-1], lines[-1]]
+        elif case == "visual":
+            script.insert(2, "inspect 20 10 90 70\nclick 100 12")
+        elif case == "premature_close":
+            script.insert(2, "click 100 12")
+        elif case == "still":
+            script = [f"click {x} 30" for x in (10, 30, 50, 70, 90)]
+        model = FakeProvider(script=script)
+        brain = s.brain(model=model)
+        brain.cfg.replan_check = brain.cfg.verify_done = False
+        brain.cfg.max_turns = 6
+        brain._settle = AsyncMock(return_value=False)
+        result = await brain.run("Send the selected file to the group")
+        if case == "still":
+            assert result.status == "stuck" and sent == script[:4], (result, sent)
+            assert "Replan once" in model.calls[3]["messages"][-1].content
+            assert model.calls[3]["images"] >= 2
+            return
+        if case in ("old", "delayed"):
+            assert "source views are identical" in model.calls[2]["messages"][0].content
+            assert len(model.calls) == 4
+            assert result.status == ("no_effect" if case == "old" else "done"), result
+            assert sent == (lines[:2] if case == "old" else lines[:2] + [lines[-1]])
+            return
+        assert result.status == "done" and sent == lines, (result, sent)
+        if case == "premature_close":
+            assert "click was NOT sent" in model.calls[3]["messages"][-1].content
+        if case in ("visual", "premature_close"):
+            assert "double-click" in model.calls[2]["messages"][0].content
+            assert model.calls[2]["images"] == 3
+            assert model.calls[3]["images"] >= 2
+        assert "新增文件" in model.calls[-2]["messages"][0].content
+        assert "current dialog" in model.calls[-2]["messages"][-1].content
+        assert "numeric suffix" in model.calls[-1]["messages"][0].content
+        assert model.calls[-1]["images"] == 4
+    asyncio.run(run())
+
+
+def test_submission_baseline_survives_menu_and_late_foreground_report():
+    from freefall.act.executor import ExecResult
+    from freefall.brain.window_progress import ActionReview
+    from freefall.commands import parse_line
+    from freefall.types import Frame
+
+    review = ActionReview("Upload my document")
+    click = parse_line("click 12 14")
+    for seq, owner, temporary, image in [(1, None, False, b"original"), (2, "app", False, b"menu"),
+                                          (3, "app", True, b"picker")]:
+        before = Frame(image, 128, 96, seq, seq=seq)
+        review.remember(owner, temporary, "screen", before, None, [(click, ExecResult(click, posted_t=seq))])
+    after = Frame(b"original", 128, 96, 4, seq=4)
+    assert review.review_due("app", False, after)
+    assert review.unchanged(after)
+    assert [f.seq for f in review.evidence(after)[1]] == [4, 1, 3]
+    assert not review.unchanged(Frame(b"new", 128, 96, 5, seq=5))
+    assert not review.unchanged(Frame(b"original", 128, 96, 100, seq=6))
+    assert not review.review_due("other", False, after)
+    assert review.baseline(after) is None
