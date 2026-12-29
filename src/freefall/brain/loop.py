@@ -8547,8 +8547,14 @@ button label from this frame, including digits, never its index. Example for two
 tap "A"
 tap "B"
 Do not press unrelated controls. Never include destructive or sending actions in a batch.
-A selected editable
-field can be followed by type. Do not guess where a menu or a new control will appear. End the turn after
+Use the latest screenshot to judge state. AX rows and editable flags can be incomplete.
+For a stable listed editor you can follow selection with type. For a custom or missing editor, click it
+by coordinates and END the turn. On the new screenshot check the intended field for a caret or selected
+text. If clear and non-sensitive, use type "text" alone without #N or newline. Never guess, overwrite
+unselected content, or re-click an active field. After typing check the actual text on the next screenshot
+before continuing. A dispatch receipt alone does not prove the text appeared. Never replay uncertain input.
+If Return is needed and authorized, verify the text and target first, then issue it in a separate turn.
+Do not guess where a menu or a new control will appear. End the turn after
 navigation, scrolling, typing or a possible submission. Check the new frame before done. If interrupted,
 resume from the observed result without replaying earlier actions.
 """
@@ -8778,7 +8784,7 @@ Only report or transfer values supported by those rows. If short, report the sho
                         done_queued = True
                         self.feedback.append(
                             "Typing withheld after a focus failure here. Check the new frame. "
-                            "If the intended editor is focused, type alone using its current field number."
+                            "If a caret or selection confirms the intended non-sensitive field, type alone without #N."
                         )
                         self._log("window_focus_boundary", turn=turn)
                         continue

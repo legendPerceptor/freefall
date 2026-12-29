@@ -1056,7 +1056,8 @@ def test_failed_focus_splits_only_the_same_targets_linked_write():
     assert not progress.needs_focus_frame("a", [click], "type")
 
 
-def test_focus_retry_observes_a_new_frame_before_typing(monkeypatch, tmp_path):
+@pytest.mark.parametrize("detail", ["focus_not_editable", "visual_focus_check"])
+def test_focus_retry_observes_a_new_frame_before_typing(monkeypatch, tmp_path, detail):
     from freefall.providers.fake import FakeProvider
     from freefall.types import Frame
     monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
@@ -1070,7 +1071,8 @@ def test_focus_retry_observes_a_new_frame_before_typing(monkeypatch, tmp_path):
 
         push()
         pair = 'click 60 25\ntype "abc"'
-        model = FakeProvider(script=[pair, pair, 'type "abc"', 'done "verified"'])
+        visual = detail == "visual_focus_check"
+        model = FakeProvider(script=([pair] if visual else [pair, pair]) + ['type "abc"', 'done "verified"'])
         brain = s.brain(model=model)
         brain.cfg.replan_check = brain.cfg.verify_done = False
         brain.cfg.max_turns = 4
@@ -1083,16 +1085,24 @@ def test_focus_retry_observes_a_new_frame_before_typing(monkeypatch, tmp_path):
             if len(sent) == 2:
                 asyncio.get_running_loop().call_later(0.05, push)
                 return dict(ok=False, error="editable_focus_missing",
-                            observed=dict(error_detail="focus_not_editable"))
+                            observed=dict(error_detail=detail))
             push()
             return dict(ok=True)
 
         s.request = reply
         result = await brain.run("Enter abc in the search box")
+        if visual:
+            assert "No text sent" in model.calls[1]["messages"][-1].content
+            assert [(c["turn_id"], c["line"]) for c in sent[:3]] == [
+                (1, "click 60 25"), (1, 'type "abc"'), (2, 'type "abc"')
+            ], (sent, result)
+            assert "after_cmd" not in sent[2]
+            assert sent[2]["frame_seq"] > sent[1]["frame_seq"]
+            return
         assert [(c["turn_id"], c["line"]) for c in sent[:4]] == [
             (1, "click 60 25"), (1, 'type "abc"'), (2, "click 60 25"), (3, 'type "abc"')
         ], (sent, result)
-        assert "not an editor" in model.calls[1]["messages"][-1].content
+        assert "AX cannot confirm editability" in model.calls[1]["messages"][-1].content
         assert "after_cmd" in sent[1] and "after_cmd" not in sent[3]
         assert sent[3]["frame_seq"] > sent[2]["frame_seq"]
 

@@ -1004,11 +1004,13 @@ def not_installed(name: str, guess: str | None = None) -> str:
 
 
 WINDOW_DETAILS = {
+    "visual_focus_check": 'No text sent. Inspect the new screenshot. If the intended non-sensitive field clearly shows a caret or selection, use type "text" alone without a number or newline. Do not click it again.',
+    "visual_input_stale": "No text sent. The visual target could not be rechecked. Inspect the current screenshot.",
     "focus_unavailable": "No input focus reported. Check the new screen for an editor before typing.",
-    "focus_not_editable": "The focused control is not an editor. Locate the actual input inside it.",
+    "focus_not_editable": "AX cannot confirm editability. The click may have worked. Check the fresh screenshot for a caret or selection in the intended field.",
     "focus_protected": "Protected field. Do not try another way to enter text.",
     "focus_outside_window": "Focus left this window. Check the intended window before continuing.",
-    "focus_id_missing": "The focused editor has no stable identity. Do not guess the field.",
+    "focus_id_missing": "AX has no stable editor ID. Check the visible caret or selection.",
     "focus_not_in_table": "The editor is not in the live table. Inspect a new frame before typing.",
     "focus_not_in_frame": "The editor was not in the decision frame. Locate it on the fresh frame.",
     "focus_ambiguous": "Multiple editors share this identity. Do not guess the target.",
@@ -1040,7 +1042,7 @@ WINDOW_HINTS = {
     "completion_unverified": "Completion not verified. Inspect the latest window. A previous draft or message "
     "is not evidence of a new action. Check the editable draft for an attachment. Never resend to verify.",
     "unsupported_window_command": "Unsupported window command. Choose a supported control or menu instead.",
-    "editable_focus_missing": "No matching editable focus. Inspect a fresh frame and focus the intended field.",
+    "editable_focus_missing": "AX did not confirm the intended editor. Check the new screenshot before deciding whether to click again.",
     "ax_focus_failed": "Focus could not be confirmed. Check the current field before any typing.",
     "input_unverified": "The write may have happened. Read back the result. Do not write or submit again.",
 }

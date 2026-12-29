@@ -84,7 +84,7 @@ class WindowProgress:
             self.history.clear()
             self.focus_failures.append((layout_key(table), tuple(actions), thumbnail(frame.jpeg)))
             if len(self.focus_failures) >= 2:
-                return "warn", "Repeated focus failure. Select a labelled editable field or report the blocker."
+                return "warn", "Repeated focus failure. Inspect the intended field on the screenshot. Avoid repeating the same click."
             return
         if any(a[0] in ("type", "el_type", "el_focus") for a in actions):
             self.focus_failures.clear()
