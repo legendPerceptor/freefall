@@ -1740,9 +1740,14 @@ def test_pending_plan_requires_same_scope_fresh_observation_and_safe_action():
     assert PendingPlan("a", old, before, prefix, [click]).resolve("a", new, after) is None
 
 
-@pytest.mark.parametrize("next_step", [
-    "press #2", "click 67 25", "scroll 60 40 0 150", 'type #1 "updates"', 'type "updates"'])
-def test_uncertain_search_input_can_navigate_on_fresh_frame(monkeypatch, tmp_path, next_step):
+@pytest.mark.parametrize("next_step,role,linked", [
+    ("press #2", "AXSearchField", False), ("click 67 25", "AXSearchField", False),
+    ("scroll 60 40 0 150", "AXSearchField", False), ('type #1 "updates"', "AXSearchField", False),
+    ('type "updates"', "AXSearchField", False),
+    ('focus #1\ntype #1 "updates"', "AXSearchField", True),
+    ('click 20 12\ntype "updates"', "AXSearchField", True),
+    ('focus #1\ntype #1 "updates"', "AXTextField", True)])
+def test_uncertain_search_input_can_navigate_on_fresh_frame(monkeypatch, tmp_path, next_step, role, linked):
     from freefall.providers.fake import FakeProvider
     from freefall.types import Frame
     monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
@@ -1750,7 +1755,9 @@ def test_uncertain_search_input_can_navigate_on_fresh_frame(monkeypatch, tmp_pat
     async def run():
         retry = next_step.startswith("type")
         caps = ["window.read.v1", "window.chain.v1"]
-        if retry:
+        if linked:
+            caps.append("window.empty_retry.v1")
+        elif retry:
             caps.append("window.search_retry.v1")
         s = await session(capabilities=caps, confirmations=False)
         s.bound_window = "panel"
@@ -1758,7 +1765,7 @@ def test_uncertain_search_input_can_navigate_on_fresh_frame(monkeypatch, tmp_pat
         async def push(seq):
             data = json.loads(table("panel", seq))
             data["data"]["elements"] = [
-                dict(n=1, title="Search", role="AXSearchField", x=1, y=4, w=38, h=18),
+                dict(n=1, title="Search", role=role, x=1, y=4, w=38, h=18),
                 dict(n=2, title="Updates", role="AXButton", x=47, y=15, w=40, h=20)]
             await s.receive(json.dumps(data))
             s.ring.push(Frame(b"", 128, 96, s.clock.now()))
@@ -1778,17 +1785,22 @@ def test_uncertain_search_input_can_navigate_on_fresh_frame(monkeypatch, tmp_pat
                 asyncio.get_running_loop().call_later(0.04, lambda: asyncio.create_task(push(2)))
                 detail = "search_readback_mismatch" if retry else "readback_mismatch"
                 return dict(ok=False, error="input_unverified", observed=dict(error_detail=detail))
-            await push(len(sent) + 1)
+            if not linked or len(sent) != 2:
+                await push(len(sent) + 1)
             return dict(ok=True)
 
         s.request = reply
         await brain.run("Search for updates and check the setting")
-        assert [item["line"] for item in sent] == ['type #1 "updates"', next_step, 'done "checked"']
+        assert [item["line"] for item in sent] == ['type #1 "updates"', *next_step.splitlines(), 'done "checked"']
+        if linked:
+            assert sent[2]["after_cmd"] == sent[1]["cmd_id"] and sent[2]["search_retry"]
+            assert not sent[2].get("ax_only") and not brain._uncertain_writes
         if retry:
             assert not sent[0].get("search_retry") and sent[1]["search_retry"]
             assert "One search retry" in model.calls[1]["messages"][-1].content
             assert not brain._uncertain_writes
-        assert not sent[0].get("ax_only")
+        if role == "AXSearchField":
+            assert not sent[0].get("ax_only")
         assert sent[1]["frame_seq"] > sent[0]["frame_seq"] and "after_cmd" not in sent[1]
         assert "latest screenshot" in model.calls[1]["messages"][-1].content
     asyncio.run(run())
@@ -1814,6 +1826,12 @@ def test_uncertain_input_blocks_duplicate_and_submit_but_not_a_different_editor(
     assert not any(retry.can_retry(cmd, frame, current) for cmd in cmds[2:])
     assert not retry.can_retry(cmds[0], Frame(b"", 128, 96, 1, seq=1), current)
     assert not guard.can_retry(cmds[0], frame, current)
+    linked = UnverifiedWrite(cmds[0], 1, empty_retry=True)
+    from freefall.commands import parse_line
+    assert linked.can_retry(cmds[1], frame, current, parse_line("click 20 10"))
+    assert not linked.can_retry(cmds[1], frame, current, parse_line("click 60 10"))
+    assert not linked.can_retry(cmds[1], frame, current, parse_line("press escape"))
+    assert not retry.can_retry(cmds[1], frame, current, parse_line("click 20 10"))
     rows[1]["value"] = "existing"
     assert not retry.can_retry(cmds[1], frame, current)
 

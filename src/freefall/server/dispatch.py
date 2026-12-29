@@ -497,7 +497,9 @@ class WireSink(Executor):
             if s.cmd_id == expected_id and cmd.verb in MUTATING and cmd.verb != "open":
                 item.update(turn_id=turn, action_index=index)
                 if cmd.args.get("search_retry") and cmd.verb in ("type", "el_type"):
-                    if index != 1 or "window.search_retry.v1" not in s.capabilities:
+                    linked = index == 2 and previous and previous[:3] == (turn, 1, frame.seq)
+                    if not ((index == 1 and "window.search_retry.v1" in s.capabilities)
+                            or ((index == 1 or linked) and "window.empty_retry.v1" in s.capabilities)):
                         return ExecResult(cmd, error="stale_target")
                     item["search_retry"] = True
                 if cmd.verb == "drag" and self.retry_drag and "screen.drag.v1" in s.capabilities:
@@ -1036,7 +1038,7 @@ WINDOW_DETAILS = {
     "focus_other_editor": "Focus belongs to a different field. Check the target label.",
     "write_precondition_changed": "The write was not issued. Check the current value and focus first.",
     "write_ack_missing": "Write acknowledgement missing. Only inspect the result. Do not submit.",
-    "readback_mismatch": "The readback did not match. Do not repeat the write.",
+    "readback_mismatch": "The readback did not match. Check the field before continuing. Only retry if explicitly offered.",
     "search_readback_mismatch": "Query not confirmed. Check the latest screenshot for results or an empty search field.",
     "clipboard_unchanged": "Clipboard unchanged. Check the selection before copying again.",
     "clipboard_owner_pending": "Clipboard source did not stabilize. Do not paste.",
@@ -2004,15 +2006,19 @@ class SessionBrain(Brain):
                     self.killswitch.trigger("window recovery limit reached")
                     return
                 self._recoveries += 1
-                search = (code == "input_unverified" and self.cfg.window_chain
-                          and "window.search_retry.v1" in s.capabilities
-                          and self.executor.window_detail == "search_readback_mismatch"
-                          and not cmd.args.get("search_retry") and cmd.verb in ("type", "el_type"))
-                if not search:
+                retryable = (code == "input_unverified" and self.cfg.window_chain
+                             and cmd.verb in ("type", "el_type") and not cmd.args.get("search_retry"))
+                search = (retryable and self.executor.window_detail == "search_readback_mismatch"
+                          and "window.search_retry.v1" in s.capabilities)
+                empty_retry = (retryable and "window.empty_retry.v1" in s.capabilities
+                               and self.executor.window_detail in ("search_readback_mismatch", "readback_mismatch")
+                               and (search or (cmd.args.get("element") or {}).get("role") in
+                                    ("AXSearchField", "AXTextField")))
+                if not search and not empty_retry:
                     self.feedback.append(WINDOW_HINTS[code])
                 if code == "input_unverified":
                     scope = getattr(self, "_window_scope", None)
-                    self._uncertain_writes[scope] = UnverifiedWrite(cmd, frame.seq, search=search)
+                    self._uncertain_writes[scope] = UnverifiedWrite(cmd, frame.seq, search=search, empty_retry=empty_retry)
                     self._pending_plan = None
                     self._window_check = ""
                     self._window_review = False

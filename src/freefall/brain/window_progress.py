@@ -92,25 +92,37 @@ def _stable_patch(old, new, row):
 class UnverifiedWrite:
     """Protect the uncertain edit, while leaving independent navigation available."""
 
-    def __init__(self, cmd, seq, *, search=False):
+    def __init__(self, cmd, seq, *, search=False, empty_retry=False):
         self.seq = seq
         self.editor = self.field(cmd)
         self.search = search
+        self.empty_retry = empty_retry
 
     def retry_target(self, frame, table):
         # A hidden AX value is not proof of emptiness. Only a client able to
         # recheck the original field locally can accept this special command.
-        if not self.search or frame.seq <= self.seq or not table or table.frame_seq != frame.seq:
+        if not (self.search or self.empty_retry) or frame.seq <= self.seq or not table or table.frame_seq != frame.seq:
             return None
-        fields = [row for row in table.elements.values() if row.get("role") == "AXSearchField"
+        role = self.editor[0] if self.empty_retry and self.editor else "AXSearchField"
+        if role not in ("AXSearchField", "AXTextField"):
+            return None
+        fields = [row for row in table.elements.values() if row.get("role") == role
                   and (not self.editor or self.editor == (row["role"], row.get("title")))]
         return fields[0] if len(fields) == 1 and not fields[0].get("value") else None
 
-    def can_retry(self, cmd, frame, table):
+    def can_retry(self, cmd, frame, table, previous=None):
         if cmd.verb not in ("type", "el_type") or cmd.args.get("ax_only"):
             return False
         text = cmd.args.get("text", "")
         row = self.retry_target(frame, table)
+        if previous:
+            if not self.empty_retry or not row:
+                return False
+            if single_click(previous):
+                if not _inside(row, previous.args["x"], previous.args["y"]):
+                    return False
+            elif previous.verb != "el_focus" or previous.args.get("element") != row:
+                return False
         return bool(row and text.strip() and text.isprintable()
                     and (cmd.verb == "type" or cmd.args.get("element") == row))
 

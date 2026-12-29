@@ -5384,8 +5384,9 @@ class Brain:
         }
         # A focused search widget may require real key input. Run the full
         # risk assessment up front instead of granting AX-only authority.
-        if (self.cfg.window_chain and v == "el_type" and a.get("element", {}).get("role") == "AXSearchField"
-                and not a["element"].get("value") and "\n" not in a["text"]):
+        if (self.cfg.window_chain and v == "el_type" and (a.get("search_retry") or (
+                a.get("element", {}).get("role") == "AXSearchField"
+                and not a["element"].get("value") and "\n" not in a["text"]))):
             plan["allow_fast"] = False
         if getattr(self.gate, "profile", None) == "floor":
             plan["stale"] = stale
@@ -8554,12 +8555,15 @@ class Brain:
         cursor_px = self._cursor_px(frame)
         uncertain = self._uncertain_writes.get(scope)
         retry_field = uncertain.retry_target(frame, table) if uncertain else None
-        if retry_field and self._shows_last_input(frame):
+        # Snapshot before streaming: the first focus action can advance the
+        # mutation sequence before the linked type line has been parsed.
+        retry_ready = bool(retry_field and self._shows_last_input(frame))
+        if retry_ready:
             self.feedback.append(
-                "Inspect the latest screenshot. If matching results or the query are visible, use them. "
-                "Only if the original search field is visibly empty, focus it if needed, then on a fresh "
-                "frame use type #N with the exact requested label alone. One search retry is available. "
-                "Do not press Enter or paste.")
+                "Inspect the latest screenshot. If the text or matching results are visible, use them. "
+                "If the original field is empty, use type #N with the requested text. "
+                + ("One search retry" if retry_field["role"] == "AXSearchField" else "One input retry")
+                + " is available. The device checks the original field is still empty. Do not press Enter or paste.")
             self._inspect(Command("inspect", dict(x=max(0, retry_field["x"] - 12), y=max(0, retry_field["y"] - 12),
                                                   w=retry_field["w"] + 24, h=retry_field["h"] + 140), "inspect"), frame)
         elif uncertain:
@@ -9149,8 +9153,9 @@ wait 500. Do not plan, edit, or interact."""
                         if visual_done:
                             self._window_review = True
                         p = Rejected("done", reason, p.index)
-                    elif (uncertain and chain and not planned_keys and self._shows_last_input(frame)
-                          and uncertain.can_retry(p, frame, table)):
+                    elif (uncertain and chain and retry_ready
+                          and (not planned_keys or (len(planned_keys) == 1 and previous_action))
+                          and uncertain.can_retry(p, frame, table, previous_action)):
                         # The client checks the local, unredacted value and the original editor identity.
                         p.args["search_retry"] = True
                     elif uncertain and uncertain.blocks(p, frame, table):
@@ -9218,7 +9223,7 @@ wait 500. Do not plan, edit, or interact."""
                         done_queued = True
                         self._log("window_plan_boundary", previous=previous_action.verb, next=p.verb)
                         continue
-                    if chain and previous_action and p.verb == "type":
+                    if chain and previous_action and p.verb == "type" and not p.args.get("search_retry"):
                         pending_steps.append(p)
                         # A coordinate-only write needs the new caret or selection.
                         done_queued = True
