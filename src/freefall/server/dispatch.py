@@ -2449,8 +2449,9 @@ class SessionBrain(Brain):
                                      ". Sent is not proof of effect. Read the current visible result and continue "
                                      "from the first missing step. Preserve any correct prefix; do not reset it.")
             if self._window_observation and not self._done_summary and not self.killswitch.stopped:
-                status = self._window_progress.record(*self._window_observation, self._window_actions,
-                                                      self._window_focus_failed)
+                status = self._window_progress.record(
+                    *self._window_observation, self._window_actions, self._window_focus_failed,
+                    checkpoint=self._pending_plan is not None)
                 if status:
                     action, message = status
                     self._log("window_progress", turn=turn, action=action, reason=message)

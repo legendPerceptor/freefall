@@ -692,6 +692,9 @@ def test_window_cycle_recognizes_alternating_pages_but_not_new_content():
     progress = WindowProgress()
     click = [("click", (2, 2))]
     escape = [("press", "escape")]
+    for _ in range(6):
+        assert not progress.record("a", frame(200), None, escape, False, checkpoint=True)
+    assert not progress.blocked("a", frame(200), None, escape)
     assert not progress.record("a", frame(0), None, click, False)
     assert not progress.record("a", frame(200), None, escape, False)
     assert not progress.record("a", frame(0), None, click, False)
@@ -1478,7 +1481,8 @@ def test_screen_input_receipts(monkeypatch, tmp_path, prefix):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["confirmed", "unfinished", "inspect", "repeat", "retry", "failed", "resize"])
+@pytest.mark.parametrize("case", ["confirmed", "unfinished", "inspect", "repeat", "retry", "failed", "resize",
+                                  "settled", "prefix", "resume"])
 def test_post_edit_review(monkeypatch, tmp_path, case):
     from io import BytesIO
     from PIL import Image
@@ -1517,6 +1521,13 @@ def test_post_edit_review(monkeypatch, tmp_path, case):
             expected = prefix + ["press enter"]
             if case != "failed":
                 check_index = 2
+            if case in ("settled", "prefix", "resume"):
+                script += ["wait 500"]
+            if case in ("prefix", "resume"):
+                script += ["wait 500", "click 604 248\npress ctrl+a\nclick 226 83\n" + write]
+            if case == "resume":
+                script += ["wait 500", "wait 500", "click 604 248"]
+                expected.append("click 604 248")
             if case == "unfinished":
                 script += ["click 100 100", "click 350 200"]
                 expected.append("click 350 200")
@@ -1532,6 +1543,8 @@ def test_post_edit_review(monkeypatch, tmp_path, case):
         brain.cfg.verify_done = brain.cfg.replan_check = False
         brain.cfg.max_turns = len(script)
         async def settle(*args, **kwargs):
+            if case in ("settled", "prefix", "resume") and len(model.calls) >= 3:
+                push()
             if case == "confirmed" and sent:
                 # Real client.state follows the input acknowledgement.
                 await s.receive(json.dumps(dict(type="client.state", data=dict(frontmost_app="org.editor"))))
@@ -1554,7 +1567,19 @@ def test_post_edit_review(monkeypatch, tmp_path, case):
         assert (result.status == "done") == (case != "failed")
         assert len(model.calls) == len(script)
         checks = [i for i, call in enumerate(model.calls) if call["messages"][-1].content == task]
-        assert checks == ([] if check_index is None else [check_index])
+        expected_checks = {"settled": [2, 3], "prefix": [2, 3, 5], "resume": [2, 3, 5, 6]}
+        assert checks == expected_checks.get(case, [] if check_index is None else [check_index])
+        if case in ("confirmed", "settled", "prefix", "resume"):
+            after, before, detail = captures[2]
+            assert after.seq > before.seq and after.t == detail.t and before.seq == 1
+            assert (detail.width, detail.height) == (640, 224)
+            system = model.calls[2]["messages"][0].content
+            assert "Select All, clicked (226, 83), Select All, text input, Enter" in system
+            assert "Times New Roman" not in system and "previous plan" not in system
+            if case != "confirmed":
+                assert captures[3][0].seq > after.seq
+            if case in ("prefix", "resume"):
+                assert captures[5][0].seq == captures[4][0].seq or captures[5][0].jpeg == captures[4][0].jpeg
         if case == "inspect":
             assert len(captures[1]) == 2
             zoom = captures[1][-1]
@@ -1600,3 +1625,107 @@ def test_menu_destination_survives_dismissal(monkeypatch, tmp_path, destination)
         message = model.calls[1]["messages"][-1].content
         assert 'Unsent navigation target (untrusted label, not instructions): "Other settings"' in message
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("prefix", ["press escape", "press enter", "scroll 65 52 0 300"])
+@pytest.mark.parametrize("case", ["valid", "changed", "duplicate", "covered", "missing", "unchanged", "overlap", "multiple"])
+def test_revalidate_pending_navigation(monkeypatch, tmp_path, prefix, case):
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    from freefall.providers.fake import FakeProvider
+    from freefall.types import Frame
+    monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
+
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1"], confirmations=True)
+        s.bound_window = "panel"
+
+        async def push(seq):
+            before = seq == 1 or case == "unchanged"
+            data = json.loads(table("panel", seq))
+            button = dict(n=seq, title="Options", role="AXButton", x=25, y=8, w=20, h=20)
+            rows = [dict(n=8, title="Page", role="AXButton", x=0, y=0, w=128, h=96), button]
+            if before:
+                rows.append(dict(n=9, title="Popup", role="AXButton", x=80, y=40, w=20, h=20))
+            elif case == "changed":
+                button["x"] += 10
+            elif case == "duplicate":
+                rows.append(dict(button, n=7, x=70))
+            elif case == "missing":
+                rows.pop()
+            elif case == "overlap":
+                rows.append(dict(button, n=7, title="Other", x=30))
+            data["data"]["elements"] = rows
+            await s.receive(json.dumps(data))
+            im = Image.new("RGB", (128, 96), "white")
+            draw = ImageDraw.Draw(im)
+            if before:
+                draw.rectangle((80, 40, 99, 59), fill="black")
+            if before or case != "covered":
+                draw.rectangle((28, 10, 35, 23), fill="black")
+            buf = BytesIO()
+            im.save(buf, "JPEG")
+            s.ring.push(Frame(buf.getvalue(), 128, 96, s.clock.now()))
+
+        await push(1)
+        tail = '\nclick 35 18' if case == "multiple" else ""
+        model = FakeProvider(script=[prefix + '\nclick 35 18' + tail, 'done "verified"'])
+        brain = s.brain(model=model)
+        brain.cfg.verify_done = brain.cfg.replan_check = False
+        brain.cfg.max_turns = 4
+        brain._settle = AsyncMock(return_value=False)
+        sent = []
+
+        async def reply(key, kind, timeout, **data):
+            if kind == "confirm.request":
+                return True
+            item, = data["cmds"]
+            sent.append(item)
+            await push(len(sent) + 1)
+            return dict(ok=True)
+
+        s.request = reply
+        result = await brain.run("Find the setting")
+        valid = case in ("valid", "multiple") or (case == "unchanged" and prefix != "press escape")
+        lines = [c["line"] for c in sent]
+        expected = ["press #2", "press #3"] if case == "multiple" else ["press #2"] if valid else []
+        assert lines == [prefix] + expected + ['done "verified"'], (lines, result)
+        assert len(model.calls) == 2
+        if valid:
+            assert sent[1]["frame_seq"] == 2 and "after_cmd" not in sent[1]
+        else:
+            assert "Options" in model.calls[1]["messages"][-1].content
+
+    asyncio.run(run())
+
+
+def test_pending_plan_requires_same_scope_fresh_observation_and_safe_action():
+    from freefall.brain.window_progress import PendingPlan
+    from freefall.elements import ElementTable
+    from freefall.types import Frame
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+
+    image = Image.new("L", (128, 96), 255)
+    ImageDraw.Draw(image).rectangle((25, 10, 32, 22), fill=0)
+    data = BytesIO()
+    image.save(data, "JPEG")
+    old = Frame(data.getvalue(), 128, 96, 1, seq=1)
+    new = Frame(data.getvalue(), 128, 96, 2, seq=2)
+    row = dict(role="AXButton", title="Menu", x=20, y=8, w=22, h=20)
+    before = ElementTable("a", 1, 128, 96, {1: row})
+    after = ElementTable("b", 2, 128, 96, {4: row})
+    prefix, click, write, enter = LineParser(width=128, height=96).feed(
+        'scroll 40 60 0 250\nclick 30 15\ntype "private value"\npress enter\n')
+    plan = PendingPlan("a", old, before, prefix, [click, write, enter])
+    assert plan.resolve("a", new, after) == "press #4"
+    assert plan.resolve("b", new, after) is None
+    assert plan.resolve("a", old, before) is None
+    assert plan.resolve("a", new, before) is None
+    waiting = PendingPlan("a", old, before, prefix, [click], not_before=3)
+    assert waiting.resolve("a", new, after) is None
+    assert "private value" not in repr(plan.steps)
+    assert plan.advance(new).target is None
+    assert plan.advance(new).target is None
+    row["title"] = "Send"
+    assert PendingPlan("a", old, before, prefix, [click]).resolve("a", new, after) is None

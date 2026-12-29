@@ -6,6 +6,8 @@ from io import BytesIO
 
 from PIL import Image
 
+from ..types import Frame
+
 
 def screen_buttons(frame):
     """Resolve unique foreground button names only on the model's own frame."""
@@ -21,21 +23,132 @@ def screen_buttons(frame):
     return {key: point for key, point in points.items() if point is not None}
 
 
-def pending_control(cmd, table):
-    """Keep a navigation label across dismissal, never a stale ID, point or field value."""
+_CONTROLS = {"AXButton", "AXMenuItem", "AXTab", "AXLink"}
+
+
+def _inside(e, x, y):
+    return e["x"] <= x < e["x"] + e["w"] and e["y"] <= y < e["y"] + e["h"]
+
+
+def _leaf(table, x, y):
+    hits = [e for e in table.elements.values() if e.get("role") in _CONTROLS and _inside(e, x, y)]
+    # Only discard strict ancestors. Overlapping siblings and coincident
+    # controls remain ambiguous, even if one has a smaller area.
+    leaves = [e for e in hits if not any(
+        f["w"] * f["h"] < e["w"] * e["h"] and _inside(e, f["x"], f["y"])
+        and _inside(e, f["x"] + f["w"] - 1, f["y"] + f["h"] - 1) for f in hits)]
+    return leaves[0] if len(leaves) == 1 else None
+
+
+def _target(cmd, table):
     if cmd.verb == "el_press":
-        hits = [cmd.args["element"]]
+        row = cmd.args["element"]
     elif single_click(cmd) and table:
         x, y = cmd.args["x"], cmd.args["y"]
-        hits = [e for e in table.elements.values()
-                if e.get("role") in ("AXButton", "AXMenuItem", "AXTab", "AXLink")
-                and e["x"] <= x < e["x"] + e["w"] and e["y"] <= y < e["y"] + e["h"]]
+        row = _leaf(table, x, y)
+        if not row:
+            return None
     else:
         return None
-    if len(hits) != 1 or hits[0].get("role") not in ("AXButton", "AXMenuItem", "AXTab", "AXLink"):
-        return None
-    title = hits[0].get("title")
-    return title if isinstance(title, str) and title.strip() and title.isprintable() and len(title) <= 80 else None
+    name = row.get("title")
+    if (row.get("role") in _CONTROLS and isinstance(name, str) and name.strip()
+            and name.isprintable() and len(name) <= 80):
+        return row
+
+
+def _identity(row):
+    return tuple(row.get(k) for k in ("role", "title", "value", "x", "y", "w", "h"))
+
+
+def _stable_patch(old, new, row):
+    # Check the control itself, not the surrounding popup. A flat patch
+    # cannot establish that an underlying AX control is actually visible.
+    from PIL import ImageChops, ImageStat
+    x, y, w, h = (row[k] for k in ("x", "y", "w", "h"))
+    if w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > new.width or y + h > new.height:
+        return False
+    try:
+        patches = []
+        for frame in (old, new):
+            with Image.open(BytesIO(frame.jpeg)) as im:
+                if im.size != (new.width, new.height):
+                    return False
+                patches.append(im.crop((x, y, x + w, y + h)).convert("L"))
+        diff = ImageChops.difference(*patches)
+        center = (max(0, w // 2 - 18), 0, min(w, w // 2 + 18), h)
+        if ImageStat.Stat(diff.crop(center)).mean[0] >= 3:
+            return False
+        # A popup may cover one end of a long row. Require stable
+        # visible detail on the other side as well as the click point.
+        regions = [(0, 0, w, h)]
+        if w > 6 * h:
+            regions = [(0, 0, w // 2, h), (w // 2, 0, w, h)]
+        return any(ImageStat.Stat(patches[1].crop(box)).stddev[0] > 4
+                   and ImageStat.Stat(diff.crop(box)).mean[0] < 3 for box in regions)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return False
+
+
+class PendingPlan:
+    """One-shot continuation. Never store text, frame-local IDs or executable model lines."""
+
+    def __init__(self, scope, frame, table, previous, commands, *, not_before=0):
+        self.not_before = not_before
+        self.scope = scope
+        self.before = Frame(frame.jpeg, frame.width, frame.height, frame.t, seq=frame.seq)
+        self.steps = []
+        self.targets = []
+        self.dismiss = previous.raw.lower() in ("press escape", "press esc")
+        self.count = len(table) if table else 0
+        self.app = table.app if table else None
+        for cmd in commands:
+            row = _target(cmd, table)
+            target = None
+            if row:
+                if table and not table.truncated and sum(
+                        e.get("title") == row["title"] and e.get("role") == row["role"]
+                        for e in table.elements.values()) == 1:
+                    target = _identity(row)
+                self.steps.append((cmd.verb, row["title"]))
+            else:
+                self.steps.append((cmd.raw.lower() if cmd.verb == "press" else cmd.verb, None))
+            self.targets.append(target)
+
+    @property
+    def target(self):
+        return self.targets[0]
+
+    def advance(self, frame):
+        self.steps.pop(0)
+        self.targets.pop(0)
+        self.before = Frame(frame.jpeg, frame.width, frame.height, frame.t, seq=frame.seq)
+        self.dismiss = False
+        return self if self.steps else None
+
+    def resolve(self, scope, frame, table):
+        if (not self.target or not scope or self.scope != scope or not table or table.truncated
+                or table.app != self.app or table.frame_seq != frame.seq or frame.seq <= self.before.seq
+                or frame.t < self.not_before
+                or (frame.width, frame.height) != (self.before.width, self.before.height)):
+            return None
+        role, name = self.target[:2]
+        matches = [(n, e) for n, e in table.elements.items()
+                   if e.get("role") == role and e.get("title") == name]
+        if len(matches) != 1 or _identity(matches[0][1]) != self.target:
+            return None
+        n, row = matches[0]
+        # The client activates the center of a numbered row. A new overlay
+        # or a page-sized container must not redirect the original gesture.
+        if (row["w"] * row["h"] > frame.width * frame.height // 2 or
+                _leaf(table, row["x"] + row["w"] // 2, row["y"] + row["h"] // 2) is not row):
+            return None
+        if (re.search(r"删除|清空|清除|发送|提交|支付|购买|移除|确认|允许|授权|转账|保存|"
+                      r"\b(delete|clear|send|submit|pay|buy|remove|confirm|allow|save|ok)\b", name, re.I)
+                or not _stable_patch(self.before, frame, row)):
+            return None
+        if self.dismiss and (self.count <= len(table) or frame.jpeg == self.before.jpeg):
+            return None  # no positive evidence that the popup went away
+        return f"press #{n}"
 
 
 def single_click(cmd):
@@ -51,19 +164,17 @@ def screen_follows(previous, cmd, linked_input=False):
     return previous.raw.lower() == "press ctrl+a" and single_click(cmd)
 
 
-def follows(previous, cmd):
-    """Mirror WindowSequence.canFollow. A new turn never replays the suffix."""
-    if cmd.verb in ("type", "el_type"):
-        return ("\n" not in cmd.args["text"] and
-                (previous.verb in ("click", "el_press") or previous.raw.lower() == "press ctrl+a"))
-    if previous.raw.lower() == "press ctrl+a" and single_click(cmd):
+def needs_observation(previous, cmd):
+    """Fast path only for targets the client can validate on the original frame."""
+    if previous.verb in ("open", "scroll", "double", "type", "el_type"):
         return True
-    if previous.verb == "drag" or previous.raw.lower() == "press ctrl+a":
-        return cmd.raw.lower() == "press ctrl+c"
-    return previous.verb in ("click", "el_press") and (
-        cmd.verb in ("click", "el_press", "drag") or
-        cmd.raw.lower() in ("press ctrl+a", "press ctrl+c", "press ctrl+v")
-    )
+    if previous.verb == "press" and previous.raw.lower() != "press ctrl+a":
+        return True
+    if cmd.verb == "press":
+        return cmd.raw.lower() not in ("press ctrl+a", "press ctrl+c", "press ctrl+v")
+    if cmd.verb == "el_type":
+        return "\n" in cmd.args["text"]
+    return cmd.verb not in ("click", "el_press", "drag", "type")
 
 
 def thumbnail(jpeg):
@@ -93,6 +204,85 @@ def layout_key(table):
                  for e in table.elements.values()) if table else ()
 
 
+def edit_point(cmd):
+    if single_click(cmd):
+        return cmd.args["x"], cmd.args["y"]
+    if cmd.verb in ("el_press", "el_type"):
+        row = cmd.args.get("element") or {}
+        if all(type(row.get(k)) is int for k in ("x", "y", "w", "h")):
+            return row["x"] + row["w"] // 2, row["y"] + row["h"] // 2
+    return None
+
+
+class EditReview:
+    """One acknowledged edit. Only action kinds and positions enter the review prompt."""
+
+    def __init__(self, scope, index, frame, batch):
+        self.scope, self.index = scope, index
+        self.before = Frame(frame.jpeg, frame.width, frame.height, frame.t, seq=frame.seq)
+        self.points = []
+        self.facts = []
+        self.confirmed = self.reviewed = False
+        for cmd, res in batch:
+            if res.error or res.posted_t is None:
+                self.facts.clear()
+                self.points.clear()
+                continue
+            point = edit_point(cmd)
+            if point is not None:
+                self.points.append(point)
+                if cmd.verb != "el_type":
+                    self.facts.append(f"clicked ({point[0]}, {point[1]})")
+            if cmd.raw.lower() in ("press ctrl+a", "press cmd+a"):
+                self.facts.append("Select All")
+            if cmd.verb in ("type", "el_type"):
+                self.facts.append("text input")
+
+    def matches(self, scope):
+        # The first foreground report may arrive after typing. Only a
+        # read-only check may use this refinement of the initial scope.
+        return self.scope == scope or (isinstance(scope, tuple) and len(scope) == 3 and scope[0] == "screen"
+                                       and self.scope == ("screen", "", scope[2]))
+
+    def starts_again(self, cmd, frame):
+        point = edit_point(cmd)
+        return bool(self.confirmed and not self.reviewed and point and cmd.verb in ("click", "el_press")
+                    and (frame.width, frame.height) == (self.before.width, self.before.height)
+                    and any(abs(x - point[0]) <= 12 and abs(y - point[1]) <= 12 for x, y in self.points))
+
+    def detail(self, frame):
+        if not self.points or (frame.width, frame.height) != (self.before.width, self.before.height):
+            return None
+        x, y = self.points[-1]
+        if not (0 <= x < frame.width and 0 <= y < frame.height):
+            return None
+        w, h = min(frame.width, 320), min(frame.height, 112)
+        left = min(max(0, x - w // 2), frame.width - w)
+        top = min(max(0, y - h // 2), frame.height - h)
+        try:
+            with Image.open(BytesIO(frame.jpeg)) as image:
+                patch = image.crop((left, top, left + w, top + h))
+                buf = BytesIO()
+                patch.resize((w * 2, h * 2)).convert("RGB").save(buf, "JPEG", quality=90)
+                return Frame(buf.getvalue(), w * 2, h * 2, frame.t, label="current input area")
+        except (OSError, ValueError, Image.DecompressionBombError):
+            return None
+
+    def evidence(self, frame):
+        images = [frame]
+        note = (" Image 1 is CURRENT. Client acknowledged in order: " + ", ".join(self.facts)
+                + ". These are actions, not proof that they worked. Verify the visible result. "
+                "A value in an active input or suggestion alone does not prove it was applied.")
+        if self.before.jpeg and self.before.seq < frame.seq:
+            images.append(self.before)
+            note += " Image 2 is BEFORE the edit, for comparison only. Judge completion on image 1."
+        detail = self.detail(frame)
+        if detail:
+            images.append(detail)
+            note += f" Image {len(images)} enlarges the input area of image 1."
+        return note, images
+
+
 class WindowProgress:
     def __init__(self):
         self.history = deque(maxlen=20)
@@ -116,7 +306,7 @@ class WindowProgress:
                     return True
         return False
 
-    def record(self, scope, frame, table, actions, focus_failed):
+    def record(self, scope, frame, table, actions, focus_failed, *, checkpoint=False):
         if not scope or scope != self.scope:
             self.history.clear()
             self.focus_failures.clear()
@@ -136,6 +326,10 @@ class WindowProgress:
         if any(a[0] in ("type", "el_type", "el_focus") for a in actions):
             self.focus_failures.clear()
             self.failed_focus_target = None
+        if checkpoint:
+            # A successful prefix awaiting fresh evidence is not a completed
+            # attempt. Keep earlier full attempts and focus failures intact.
+            return
         # Do not suppress legitimate repeated data entry, scrolling or waits.
         if any(a[0] not in ("click", "double", "el_press", "press") for a in actions):
             self.history.clear()
