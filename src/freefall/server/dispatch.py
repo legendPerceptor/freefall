@@ -451,6 +451,8 @@ class WireSink(Executor):
             if cmd.verb == "scroll" and res.error is None:
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
+        if s.view_start and frame.seq < s.view_start and cmd.verb in MUTATING:
+            return ExecResult(cmd, error="stale_target")
         latest = s.ring.newest()
         if cmd.verb in COORD_VERBS and latest is not frame:
             # Do not compare a partial mapping with a complete one. Older
@@ -1016,7 +1018,7 @@ WINDOW_DETAILS = {
     "visual_focus_check": 'No text sent. Inspect the new screenshot. If the intended non-sensitive field clearly shows a caret or selection, use type "text" alone without a number or newline. Do not click it again.',
     "visual_input_stale": "No text sent. The visual target could not be rechecked. Inspect the current screenshot.",
     "focus_unavailable": "No input focus reported. Check the new screen for an editor before typing.",
-    "focus_not_editable": "AX cannot confirm editability. The click may have worked. Check the fresh screenshot for a caret or selection in the intended field.",
+    "focus_not_editable": "AX cannot confirm editability. No text sent. If the fresh screenshot shows the caret in the intended non-sensitive field, use type \"text\" alone without #N. Do not re-click.",
     "focus_protected": "Protected field. Do not try another way to enter text.",
     "focus_outside_window": "Focus left this window. Check the intended window before continuing.",
     "focus_id_missing": "AX has no stable editor ID. Check the visible caret or selection.",
@@ -1349,7 +1351,10 @@ class SessionBrain(Brain):
         ack = getattr(self.executor, "window_acked", None)
         if ack is not None and not self.killswitch.stopped:
             self.executor.window_acked = None
-            if not await self.ring.wait_for(lambda f: f.t >= ack + 0.2, 5):
+            session = self.executor.s
+            handoff = "window.handoff.v1" in session.capabilities and (session.bound_window or session.suspended_window)
+            if not await self.ring.wait_for(lambda f: f.t >= ack + 0.2 and f.seq >= session.view_start,
+                                            9 if handoff else 5):
                 self.killswitch.trigger("no fresh frame")
         if no_change and cmd is not None and via == "pid-events" and self.cfg.background:
             self._no_effect_posts += 1
@@ -2443,9 +2448,13 @@ class SessionBrain(Brain):
             self._window_focus_failed = False
             self._window_scope = sink.s.target_app or sink.s.bound_window or (
                 "screen", self.frontmost_app() or "", self._window_open_missed)
+            self._temporary_screen = bool(sink.s.suspended_window)
+            if sink.s.view_start:
+                self._window_scope = (self._window_scope, sink.s.view_start)
             self._screen_controls = "screen.controls.v1" in sink.s.capabilities
             self._screen_sequence = "screen.sequence.v1" in sink.s.capabilities
             self._screen_input = "screen.input.v1" in sink.s.capabilities
+            self._linked_delete = "window.selection_delete.v1" in sink.s.capabilities
             self._screen_clipboard = "screen.clipboard.v1" in sink.s.capabilities
             self._screen_results = []
             candidate = sink.s.state.get("window_candidate")
@@ -2466,7 +2475,7 @@ class SessionBrain(Brain):
             if self._window_observation and not self._done_summary and not self.killswitch.stopped:
                 status = self._window_progress.record(
                     *self._window_observation, self._window_actions, self._window_focus_failed,
-                    checkpoint=self._pending_plan is not None)
+                    checkpoint=self._pending_plan.steps if self._pending_plan else False)
                 if status:
                     action, message = status
                     self._log("window_progress", turn=turn, action=action, reason=message)

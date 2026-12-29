@@ -200,12 +200,17 @@ def screen_follows(previous, cmd, linked_input=False, clipboard=False):
     return previous.raw.lower() == "press ctrl+a" and single_click(cmd)
 
 
-def needs_observation(previous, cmd):
+def needs_observation(previous, cmd, table=None):
     """Fast path only for targets the client can validate on the original frame."""
     if previous.verb in ("open", "scroll", "double", "type", "el_type"):
         return True
     if previous.verb == "press" and previous.raw.lower() != "press ctrl+a":
         return True
+    if previous.raw.lower() == "press ctrl+a" and cmd.raw.lower() == "press backspace":
+        # The device also verifies the selected field receipt and live focus.
+        fields = [e for e in table.elements.values() if e.get("role") in
+                  ("AXTextArea", "AXTextField", "AXSearchField")] if table else []
+        return not fields
     if cmd.verb == "press":
         return cmd.raw.lower() not in ("press ctrl+a", "press ctrl+c", "press ctrl+v")
     if cmd.verb == "el_type":
@@ -222,9 +227,9 @@ def thumbnail(jpeg):
         return None
 
 
-def same(a, b):
+def same(a, b, *, selection=False):
     # Never count an action alone as a repeated state. Ignore cursor noise.
-    return (a[:2] == b[:2] and a[2] is not None and b[2] is not None and
+    return (a[0] == b[0] and (selection or a[1] == b[1]) and a[2] is not None and b[2] is not None and
             sum(abs(x - y) for x, y in zip(a[2], b[2])) < len(a[2]) * 1.5)
 
 
@@ -321,6 +326,8 @@ class EditReview:
 
 class WindowProgress:
     def __init__(self):
+        self.scrolls = deque(maxlen=6)
+        self.checkpoints = deque(maxlen=6)
         self.history = deque(maxlen=20)
         self.focus_failures = deque(maxlen=10)
         self.scope = None
@@ -334,7 +341,7 @@ class WindowProgress:
     def blocked(self, scope, frame, table, prefix):
         if not scope or scope != self.scope:
             return False
-        for history, threshold in ((self.focus_failures, 3), (self.history, 4)):
+        for history, threshold in ((self.focus_failures, 3), (self.history, 4), (self.checkpoints, 3)):
             candidates = [old for old in history if old[1] == tuple(prefix)]
             if len(candidates) >= threshold:
                 state = layout_key(table), tuple(prefix), thumbnail(frame.jpeg)
@@ -346,10 +353,17 @@ class WindowProgress:
         if not scope or scope != self.scope:
             self.history.clear()
             self.focus_failures.clear()
+            self.checkpoints.clear()
+            self.scrolls.clear()
             self.scope = scope
             self.failed_focus_target = None
         if not scope or not actions:
             return
+        scrolling = all(a[0] == "scroll" for a in actions)
+        if not scrolling:
+            self.scrolls.clear()
+        if not checkpoint or focus_failed:
+            self.checkpoints.clear()
         if focus_failed:
             if (len(actions) >= 2 and actions[-1][0] in ("type", "el_type")
                     and actions[-2][0] in ("click", "el_press")):
@@ -357,14 +371,42 @@ class WindowProgress:
             self.history.clear()
             self.focus_failures.append((layout_key(table), tuple(actions), thumbnail(frame.jpeg)))
             if len(self.focus_failures) >= 2:
-                return "warn", "Repeated focus failure. Inspect the intended field on the screenshot. Avoid repeating the same click."
+                return "warn", ("Repeated focus failure. No text sent. Inspect the current field. "
+                                "If a visual write also failed, stop retrying this field. "
+                                "Use a different visible control or report the blocker.")
             return
         if any(a[0] in ("type", "el_type", "el_focus") for a in actions):
             self.focus_failures.clear()
             self.failed_focus_target = None
+        if scrolling:
+            # Compare pre-scroll views across turns. Changing direction or
+            # nudging the pointer cannot mask a loop between two endpoints.
+            self.history.clear()
+            self.checkpoints.clear()
+            state = layout_key(table), (), thumbnail(frame.jpeg)
+            self.scrolls.append(state)
+            visits = sum(same(old, state) for old in self.scrolls)
+            if visits >= 3 or (len(self.scrolls) >= 4 and same(self.scrolls[-1], self.scrolls[-3])
+                               and same(self.scrolls[-2], self.scrolls[-4])):
+                return "warn", ("Repeated scrolling returned to the same view. Inspect the current screenshot. "
+                                "Check the active pane and visible buttons. Use a different route or go back "
+                                "instead of reversing direction again. If blocked, report what is missing.")
+            return
         if checkpoint:
-            # A successful prefix awaiting fresh evidence is not a completed
-            # attempt. Keep earlier full attempts and focus failures intact.
+            if isinstance(checkpoint, list) and all(a[0] in ("press", "click", "el_press") for a in actions):
+                # Later steps may change while the first unsent action stays stuck.
+                state = layout_key(table), tuple(actions), thumbnail(frame.jpeg), checkpoint[0]
+                # Varying the click inside one field should still prompt a
+                # review. Withhold only an exact match in blocked().
+                if self.checkpoints and self.checkpoints[-1][3] != state[3]:
+                    self.checkpoints.clear()
+                self.checkpoints.append(state)
+                selection = actions[-1][-1] == "press ctrl+a"
+                if sum(same(old, state, selection=selection and old[1][-1][-1] == "press ctrl+a")
+                       for old in self.checkpoints) >= 2:
+                    return "warn", ("Only the same prefix ran again. The remaining steps were NOT sent. "
+                                    "Check the screenshot and start at the first missing step or use another route. "
+                                    "Skip unrelated cleanup.")
             return
         # Do not suppress legitimate repeated data entry, scrolling or waits.
         if any(a[0] not in ("click", "double", "el_press", "press") for a in actions):

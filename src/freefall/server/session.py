@@ -552,6 +552,8 @@ class Session:
         self.window_chain = False
         self.opening_window = None
         self.bound_window = None
+        self.suspended_window = None
+        self.view_start = 0
         # What the client's frames show: "screen" (the whole display, the
         # default) or "app" (Private mode: only target_app's windows, masked
         # and cropped). The pointer lane needs "app": it never sees the whole
@@ -815,6 +817,8 @@ class Session:
             # brain reports this (public #2045).
             screen_local=egress.screen_stays_local(self.cfg),
             **({"window_read": True} if self.window_tools else {}),
+            **({"window_handoff": True} if self.window_chain and not self.target_app
+               and "window.handoff.v1" in self.capabilities else {}),
             **({"window_chain": True} if self.window_chain else {}),
             **({"routines": True} if "routines" in self.capabilities else {}),
             **({"drive_ask": True} if "drive.ask" in self.capabilities else {}),
@@ -1349,14 +1353,35 @@ class Session:
                     # Even two windows of identical dimensions have distinct ids.
                     key = d.get("window_cmd")
                     if (self.mode != "drive" or not key
-                            or key not in (self.opening_window, self.bound_window)):
+                            or key not in (self.opening_window, self.bound_window, self.suspended_window)):
                         raise ValueError("element tables need a client with a target app")
+                    if d.get("screen_view"):
+                        if (not self.window_chain or "window.handoff.v1" not in self.capabilities
+                                or key != self.bound_window or d.get("elements") != []):
+                            raise ValueError("invalid window handoff")
+                        from ..elements import parse_table
+
+                        transition = parse_table(d)
+                        latest = self.elements.latest
+                        if (transition.frame_seq <= self.view_start or
+                                (latest is not None and transition.frame_seq <= latest.frame_seq)):
+                            raise ValueError("stale window handoff")
+                        self.elements.put(transition)
+                        self.view_start = transition.frame_seq
+                        self.suspended_window, self.bound_window = key, None
+                        return
                     if key != self.bound_window:
                         # Frames can still arrive from the previous window until the
                         # first full table for this open replaces it atomically.
                         from ..elements import parse_table
 
-                        self.elements.put(parse_table(d))
+                        incoming = parse_table(d)
+                        if self.suspended_window:
+                            if incoming.frame_seq <= self.view_start:
+                                raise ValueError("stale window return")
+                            self.view_start = incoming.frame_seq
+                            self.suspended_window = None
+                        self.elements.put(incoming)
                         self.bound_window = key
                         return
                 self.elements.receive(d)

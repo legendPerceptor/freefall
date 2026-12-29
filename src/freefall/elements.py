@@ -187,7 +187,12 @@ class ElementTable:
                 line += " (behind another window: press it by number, a click there misses)"
             if n == focused and el.get("role") not in SECURE_ROLES:
                 line += " (keyboard focus)"
-            out.append(f"{line} @{cx},{cy}")
+            # Keep text for reading, but don't advertise a hit point for
+            # non-interactive labels (including hidden page titles).
+            if button_titles and el.get("role") == "AXStaticText":
+                out.append(line + " (label only)")
+            else:
+                out.append(f"{line} @{cx},{cy}")
         return out
 
     def state_text(self, limit: int = 40) -> str:

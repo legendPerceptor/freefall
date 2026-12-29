@@ -711,7 +711,9 @@ def test_window_cycle_recognizes_alternating_pages_but_not_new_content():
     for n in range(1, 8):
         assert not progress.record("b", frame(n * 20), None, click, False)
     for n in range(8):
-        assert not progress.record("b", frame(200), None, [("scroll",)], False)
+        status = progress.record("b", frame(200), None, [("scroll",)], False)
+        assert (status[0] if status else None) == ("warn" if n >= 2 else None)
+        assert not progress.blocked("b", frame(200), None, [("scroll",)])
     assert not progress.record("b", frame(0), None, [("type",)], True)
     assert progress.record("b", frame(0), None, [("type",)], True)[0] == "warn"
     assert progress.record("b", frame(0), None, [("type",)], True)[0] == "warn"
@@ -729,7 +731,8 @@ def test_tap_candidate_is_feedback_only():
     assert 'tap "Settings Language"' in rejected.reason
 
 
-def test_chain_drops_unsafe_suffix_and_keeps_final_answer(monkeypatch, tmp_path):
+@pytest.mark.parametrize("editor", [False, True])
+def test_chain_drops_unsafe_suffix_and_keeps_final_answer(monkeypatch, tmp_path, editor):
     from freefall.providers.fake import FakeProvider
     from freefall.types import Frame
     monkeypatch.setattr("freefall.safety.acting.lock_path", lambda: tmp_path / "acting.lock")
@@ -740,6 +743,11 @@ def test_chain_drops_unsafe_suffix_and_keeps_final_answer(monkeypatch, tmp_path)
             await s.receive(json.dumps(dict(type="client.state", data=dict(frontmost_app="org.example"))))
 
         await publish()
+        if editor:
+            s.capabilities = {*s.capabilities, "window.selection_delete.v1"}
+            data = json.loads(table("editor", 1))
+            data["data"]["elements"] = [dict(n=1, title="Field", role="AXTextField", x=40, y=10, w=60, h=30)]
+            await s.receive(json.dumps(data))
         s.ring.push(Frame(b"", 128, 96, s.clock.now()))
         model = FakeProvider(script=['click 60 25\npress ctrl+a\npress backspace\nclick 40 22',
                                      'say "Alpha 34%, Beta 24%"\ndone "Read the results"'])
@@ -761,7 +769,8 @@ def test_chain_drops_unsafe_suffix_and_keeps_final_answer(monkeypatch, tmp_path)
         s.request = reply
         result = await brain.run("Select text and report the scores")
         assert sent[:2] == ["click 60 25", "press ctrl+a"]
-        assert "press backspace" not in sent and "click 40 22" not in sent
+        assert ("press backspace" in sent) == editor
+        assert "click 40 22" not in sent
         assert result.status == "done" and "Alpha 34%, Beta 24%" in result.summary
         assert len(model.calls) == 2
 
@@ -1849,3 +1858,102 @@ def test_unbound_clipboard_requires_capability_and_preserves_selection(monkeypat
         assert ("paste_unconfirmed" if case == "changed" else "paste_sent") in contexts[-1]
 
     asyncio.run(run())
+
+
+def test_temporary_screen_restores_only_original_binding():
+    async def run():
+        s = await session(capabilities=["window.read.v1", "window.chain.v1", "window.handoff.v1"])
+        s.opening_window = "chat"
+        await s.receive(table("chat", 1))
+        s.opening_window = None
+        stale = json.loads(table("chat", 1))
+        stale["data"]["screen_view"] = True
+        with pytest.raises(ValueError):
+            await s.receive(json.dumps(stale))
+        switch = json.loads(table("chat", 2))
+        switch["data"]["screen_view"] = True
+        await s.receive(json.dumps(switch))
+        assert not s.brain().window_bound() and s.suspended_window == "chat"
+        with pytest.raises(ValueError):
+            await s.receive(table("other", 3))
+        with pytest.raises(ValueError):
+            await s.receive(table("chat", 1))
+        await s.receive(table("chat", 4))
+        assert s.brain().window_bound() and not s.suspended_window and s.view_start == 4
+        with pytest.raises(ValueError):
+            await s.receive(json.dumps(switch))
+        old = await session(capabilities=["window.read.v1", "window.chain.v1"])
+        old.bound_window = "chat"
+        with pytest.raises(ValueError):
+            await old.receive(json.dumps(switch))
+    asyncio.run(run())
+
+
+def test_selected_delete_requires_editor_and_rechecks_after():
+    from freefall.brain.window_progress import needs_observation
+    from freefall.elements import ElementTable
+    select, delete, click = LineParser(window_chain=True).feed("press ctrl+a\npress backspace\nclick 50 20\n")
+    t = ElementTable("t", 1, 128, 96, {1: dict(role="AXButton")})
+    assert needs_observation(select, delete, t)
+    t.elements[1]["role"] = "AXTextField"
+    assert not needs_observation(select, delete, t)
+    assert needs_observation(delete, click, t)
+    assert needs_observation(click, delete, t)
+
+
+def test_repeated_incomplete_selection_replans():
+    from io import BytesIO
+    from PIL import Image
+    from freefall.brain.window_progress import WindowProgress
+    from freefall.types import Frame
+    data = BytesIO()
+    Image.new("L", (64, 48), 80).save(data, "JPEG")
+    frame = Frame(data.getvalue(), 64, 48, 0)
+    progress = WindowProgress()
+    prefix = [("click", (5, 4)), ("press", "press ctrl+a")]
+    shifted = [("click", (14, 4)), prefix[-1]]
+    progress.record("chat", frame, None, shifted, False, checkpoint=[("press backspace", None)])
+    for i in range(3):
+        pending = [("press backspace", None)] + ([("click", None)] if i == 1 else [])
+        status = progress.record("chat", frame, None, prefix, False, checkpoint=pending)
+        assert status[0] == "warn"
+    assert not progress.blocked("chat", frame, None, shifted)
+    assert progress.blocked("chat", frame, None, prefix)
+    assert not progress.blocked("dialog", frame, None, prefix)
+    progress.record("chat", frame, None, [("type",)], False)
+    assert not progress.blocked("chat", frame, None, prefix)
+
+
+def test_window_labels_keep_text_without_advertising_hidden_hit_points():
+    from freefall.elements import ElementTable
+    t = ElementTable("t", 1, 128, 96, {
+        1: dict(role="AXStaticText", title="Updates", x=10, y=10, w=40, h=10),
+        2: dict(role="AXButton", title="Check", x=10, y=40, w=40, h=10),
+    })
+    label, button = t.lines(button_titles=True)
+    assert "Updates" in label and "label only" in label and "@" not in label
+    assert 'tap "Check" @30,45' in button
+    assert "@30,15" in t.lines()[0]
+
+
+def test_scroll_loop_warns_on_revisits_and_resets_on_navigation():
+    from io import BytesIO
+    from PIL import Image
+    from freefall.brain.window_progress import WindowProgress
+    from freefall.types import Frame
+    progress = WindowProgress()
+
+    def scroll(color, scope="app"):
+        buf = BytesIO()
+        Image.new("L", (64, 48), color).save(buf, "JPEG")
+        frame = Frame(buf.getvalue(), 64, 48, 0)
+        return progress.record(scope, frame, None, [("scroll", color)], False, checkpoint=True)
+
+    for color in [10, 30, 50, 70, 90, 110, 90]:
+        assert not scroll(color)
+    assert scroll(110)[0] == "warn"
+    assert not scroll(110, "dialog")
+    assert not scroll(110, "dialog")
+    assert scroll(110, "dialog")[0] == "warn"
+    progress.record("dialog", Frame(b"", 64, 48, 0), None, [("click", 1)], False)
+    assert not scroll(110, "dialog")
