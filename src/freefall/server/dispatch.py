@@ -1894,6 +1894,15 @@ class SessionBrain(Brain):
                 self._log("window_refusal_detail", code=detail)
             if cmd.verb in MUTATING:
                 self._window_actions.append(action_key(cmd))
+                if (self._screen_sequence and self.cfg.window_tools == "dynamic" and not self.window_bound()
+                        and s.sent_cmd_id == s.cmd_id and cmd.verb != "open"):
+                    # Record acknowledgements, never the contents of a write.
+                    kind = cmd.verb
+                    if cmd.verb == "click":
+                        kind = f"click {cmd.args['x']} {cmd.args['y']}"
+                    elif cmd.verb == "press" and cmd.raw.lower() in ("press ctrl+a", "press enter"):
+                        kind = cmd.raw.lower()
+                    self._screen_results.append(kind + (" (failed)" if error else " (sent)"))
                 self._window_focus_failed |= error in ("editable_focus_missing", "ax_focus_failed")
         if error and cmd.verb == "done" and self.cfg.window_chain:
             self._window_review = True
@@ -2422,6 +2431,8 @@ class SessionBrain(Brain):
                 "screen", self.frontmost_app() or "", self._window_open_missed)
             self._screen_controls = "screen.controls.v1" in sink.s.capabilities
             self._screen_sequence = "screen.sequence.v1" in sink.s.capabilities
+            self._screen_input = "screen.input.v1" in sink.s.capabilities
+            self._screen_results = []
             candidate = sink.s.state.get("window_candidate")
             self._window_candidate = candidate if isinstance(candidate, str) and candidate.isprintable() else ""
             self._window_observation = None
@@ -2433,6 +2444,10 @@ class SessionBrain(Brain):
                 answer = "\n".join(t for t in self.said[said_start:] if t and t not in self._done_summary)
                 if answer:
                     self._done_summary += "\n" + answer
+            if self._screen_results and not self._done_summary:
+                self.feedback.append("Last batch in order: " + ", ".join(self._screen_results[-6:]) +
+                                     ". Sent is not proof of effect. Read the current visible result and continue "
+                                     "from the first missing step. Preserve any correct prefix; do not reset it.")
             if self._window_observation and not self._done_summary and not self.killswitch.stopped:
                 status = self._window_progress.record(*self._window_observation, self._window_actions,
                                                       self._window_focus_failed)

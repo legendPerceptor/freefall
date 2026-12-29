@@ -1173,6 +1173,12 @@ class Session:
                         )
                         # Optional centers belong to this frame only. Never carry
                         # a stale button map in persistent client state.
+                        sample = d.get("screen_ax")
+                        if (isinstance(sample, dict) and "screen.sequence.v1" in self.capabilities
+                                and sample.get("status") in ("ok", "timeout", "busy", "no_window", "window_changed",
+                                                             "empty", "protected", "error", "no_controls")
+                                and type(sample.get("ms")) is int and 0 <= sample["ms"] <= 60000):
+                            f.meta["screen_ax"] = {"status": sample["status"], "ms": sample["ms"]}
                         buttons = d.get("screen_buttons")
                         if (self.window_chain and "screen.sequence.v1" in self.capabilities
                                 and isinstance(buttons, list) and len(buttons) <= 64

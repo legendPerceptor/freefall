@@ -21,12 +21,31 @@ def screen_buttons(frame):
     return {key: point for key, point in points.items() if point is not None}
 
 
+def pending_control(cmd, table):
+    """Keep a navigation label across dismissal, never a stale ID, point or field value."""
+    if cmd.verb == "el_press":
+        hits = [cmd.args["element"]]
+    elif single_click(cmd) and table:
+        x, y = cmd.args["x"], cmd.args["y"]
+        hits = [e for e in table.elements.values()
+                if e.get("role") in ("AXButton", "AXMenuItem", "AXTab", "AXLink")
+                and e["x"] <= x < e["x"] + e["w"] and e["y"] <= y < e["y"] + e["h"]]
+    else:
+        return None
+    if len(hits) != 1 or hits[0].get("role") not in ("AXButton", "AXMenuItem", "AXTab", "AXLink"):
+        return None
+    title = hits[0].get("title")
+    return title if isinstance(title, str) and title.strip() and title.isprintable() and len(title) <= 80 else None
+
+
 def single_click(cmd):
     return cmd.verb == "click" and cmd.args.get("count") == 1 and cmd.args.get("button") == "left"
 
 
-def screen_follows(previous, cmd):
-    """Desktop input: only visible points and select-all have linked receipts."""
+def screen_follows(previous, cmd, linked_input=False):
+    """Only clients that recheck focus can type against a click receipt."""
+    if linked_input and cmd.verb == "type" and not any(ord(c) < 32 for c in cmd.args["text"]):
+        return single_click(previous) or previous.raw.lower() == "press ctrl+a"
     if single_click(previous):
         return single_click(cmd) or cmd.raw.lower() == "press ctrl+a"
     return previous.raw.lower() == "press ctrl+a" and single_click(cmd)
